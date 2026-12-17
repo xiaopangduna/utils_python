@@ -10,6 +10,7 @@ from lovely_utils.video.video_processor import (
     VideoProcessor,
     allocate_output_dir_names,
     collect_video_files,
+    deduplicate_frames,
 )
 
 runner = CliRunner()
@@ -122,6 +123,7 @@ def test_extract_frames_cli(tmp_path: Path):
             "1",
             "--prefix",
             "cam",
+            "--no-dedup",
         ],
     )
 
@@ -213,6 +215,7 @@ def test_extract_frames_cli_handles_file_and_directory(tmp_path: Path):
             str(save_dir),
             "--freq",
             "1",
+            "--no-dedup",
         ],
     )
 
@@ -250,6 +253,7 @@ def test_extract_frames_cli_continues_after_unreadable_video(tmp_path: Path):
             str(save_dir),
             "--freq",
             "1",
+            "--no-dedup",
         ],
     )
 
@@ -259,4 +263,84 @@ def test_extract_frames_cli_continues_after_unreadable_video(tmp_path: Path):
     assert sorted(path.name for path in (save_dir / "good").glob("*.jpg")) == [
         "good_00000.jpg",
         "good_00001.jpg",
+    ]
+
+
+def _write_jpeg(path: Path, color: tuple[int, int, int], quality: int = 95) -> None:
+    image = np.full((32, 32, 3), color, dtype=np.uint8)
+    assert cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+
+
+def test_deduplicate_frames_matches_any_kept_frame(tmp_path: Path):
+    _write_jpeg(tmp_path / "frame_00000.jpg", (0, 0, 255))
+    image = np.zeros((32, 32, 3), dtype=np.uint8)
+    image[:, :16] = (255, 255, 255)
+    assert cv2.imwrite(str(tmp_path / "frame_00001.jpg"), image)
+    _write_jpeg(tmp_path / "frame_00002.jpg", (0, 0, 255), quality=70)
+
+    result = deduplicate_frames(tmp_path, phash_threshold=0, workers=2)
+
+    assert result.kept == 2
+    assert result.removed == 1
+    assert sorted(path.name for path in tmp_path.glob("*.jpg")) == [
+        "frame_00000.jpg",
+        "frame_00001.jpg",
+    ]
+
+
+def test_deduplicate_frames_drops_identical_bytes_and_matching_phash(tmp_path: Path):
+    _write_jpeg(tmp_path / "frame_00000.jpg", (0, 0, 255))
+    (tmp_path / "frame_00002.jpg").write_bytes((tmp_path / "frame_00000.jpg").read_bytes())
+    _write_jpeg(tmp_path / "frame_00001.jpg", (0, 0, 255), quality=70)
+    _write_jpeg(tmp_path / "frame_00003.jpg", (255, 255, 255))
+    image = np.zeros((32, 32, 3), dtype=np.uint8)
+    image[:, :16] = (255, 255, 255)
+    assert cv2.imwrite(str(tmp_path / "frame_00004.jpg"), image)
+
+    result = deduplicate_frames(tmp_path, phash_threshold=0)
+
+    assert result.kept == 2
+    assert result.removed == 3
+    assert sorted(path.name for path in tmp_path.glob("*.jpg")) == [
+        "frame_00000.jpg",
+        "frame_00004.jpg",
+    ]
+
+
+def test_extract_frames_cli_deduplicates_by_default(tmp_path: Path):
+    video_path = tmp_path / "flat.avi"
+    save_dir = tmp_path / "frames"
+    writer = cv2.VideoWriter(
+        str(video_path),
+        cv2.VideoWriter_fourcc(*"MJPG"),
+        10,
+        (32, 24),
+    )
+    assert writer.isOpened()
+    frame = np.full((24, 32, 3), (20, 40, 60), dtype=np.uint8)
+    try:
+        for _ in range(4):
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    result = runner.invoke(
+        app,
+        [
+            "video",
+            "extract-frames",
+            "--video",
+            str(video_path),
+            "--save-dir",
+            str(save_dir),
+            "--freq",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "kept 1 after dedup, removed 3" in result.stdout
+    assert "done: 1 succeeded, 0 failed, 1 frame(s)" in result.stdout
+    assert sorted(path.name for path in (save_dir / "flat").glob("*.jpg")) == [
+        "flat_00000.jpg",
     ]

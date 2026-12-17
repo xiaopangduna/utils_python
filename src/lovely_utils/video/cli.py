@@ -6,10 +6,12 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 
 from .video_processor import (
+    DedupResult,
     ExtractResult,
     VideoProcessor,
     allocate_output_dir_names,
     collect_video_files,
+    deduplicate_frames,
 )
 
 app = typer.Typer(name="video")
@@ -38,6 +40,18 @@ def extract_frames(
         None,
         "--prefix",
         help="Filename prefix for saved frames. Defaults to the video file name.",
+    ),
+    dedup: bool = typer.Option(
+        True,
+        "--dedup/--no-dedup",
+        help="Remove duplicate frames after each video is extracted.",
+    ),
+    phash_threshold: int = typer.Option(
+        0,
+        "--phash-threshold",
+        min=0,
+        max=64,
+        help="Drop a frame when its pHash distance to any already kept frame is at most this value.",
     ),
 ):
     """Extract frames from one or more videos at a fixed frame interval."""
@@ -73,10 +87,28 @@ def extract_frames(
                 fg=typer.colors.RED,
             )
             continue
+        dedup_result = None
+        if dedup:
+            try:
+                dedup_result = deduplicate_frames(
+                    target,
+                    phash_threshold,
+                    on_progress=lambda done, total_frames, kept, removed: typer.echo(
+                        f"[{index}/{total}] dedup {done}/{total_frames}, "
+                        f"kept {kept}, removed {removed}"
+                    ),
+                )
+            except (RuntimeError, ValueError) as exc:
+                failed.append((video_path, str(exc)))
+                typer.secho(
+                    f"[{index}/{total}] {video_path}: failed: {exc}",
+                    fg=typer.colors.RED,
+                )
+                continue
         succeeded += 1
-        total_saved += result.saved
+        total_saved += dedup_result.kept if dedup_result is not None else result.saved
         typer.secho(
-            _saved_message(index, total, video_path, target, result),
+            _saved_message(index, total, video_path, target, result, dedup_result),
             fg=typer.colors.GREEN,
         )
 
@@ -93,6 +125,7 @@ def _saved_message(
     video_path: Path,
     target: Path,
     result: ExtractResult,
+    dedup_result: DedupResult | None,
 ) -> str:
     message = (
         f"[{index}/{total}] {video_path}: saved {result.saved} frame(s) to {target}"
@@ -101,6 +134,10 @@ def _saved_message(
         message += (
             f" (container {result.container_frames}, "
             f"{result.undecodable} not decodable)"
+        )
+    if dedup_result is not None:
+        message += (
+            f", kept {dedup_result.kept} after dedup, removed {dedup_result.removed}"
         )
     return message
 

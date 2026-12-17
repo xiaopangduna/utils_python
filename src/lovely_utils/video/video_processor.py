@@ -1,16 +1,26 @@
 # -*- coding: utf-8 -*-
 """Tools for reading videos and writing image sequences."""
 
+import hashlib
+import io
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
+import imagehash
+from PIL import Image
+
+PHASH_BITS = 64
+_PROBE_CHUNK = 256
 
 # Directories are scanned one level deep by suffix. An explicit file is accepted as-is.
 VIDEO_SUFFIXES = frozenset(
@@ -97,6 +107,14 @@ class ExtractResult:
     undecodable: int
 
 
+@dataclass(frozen=True)
+class DedupResult:
+    """Frames kept and removed while deduplicating one directory."""
+
+    kept: int
+    removed: int
+
+
 def allocate_output_dir_names(videos: list[Path]) -> list[str]:
     """Return one output directory name per video.
 
@@ -177,6 +195,144 @@ def _frame_indexes(save_dir: Path, prefix: str) -> list[int]:
         if match:
             indexes.append(int(match.group(1)))
     return sorted(indexes)
+
+
+def deduplicate_frames(
+    save_dir: Path,
+    phash_threshold: int = 0,
+    workers: int | None = None,
+    on_progress: Callable[[int, int, int, int], None] | None = None,
+) -> DedupResult:
+    """Delete duplicate frames in one extracted directory.
+
+    Each file is read once. SHA-256 and pHash run on ``workers`` threads, while
+    keep-or-delete stays in filename order. A later file with the same bytes as
+    an earlier one is removed. Otherwise it is removed when its pHash is within
+    ``phash_threshold`` of any frame already kept. Kept files keep their names.
+
+    ``on_progress`` receives ``(done, total, kept, removed)`` every 1000 files
+    and once at the end.
+
+    Raises:
+        ValueError: ``phash_threshold`` is outside 0..64, or ``workers`` is below 1.
+        RuntimeError: A frame image cannot be read.
+    """
+    if phash_threshold < 0 or phash_threshold > PHASH_BITS:
+        raise ValueError(
+            f"phash_threshold must be 0..{PHASH_BITS}, got {phash_threshold}"
+        )
+    worker_count = min(8, os.cpu_count() or 1) if workers is None else workers
+    if worker_count < 1:
+        raise ValueError(f"workers must be >= 1, got {worker_count}")
+
+    frames = sorted(save_dir.glob("*.jpg"))
+    total = len(frames)
+    seen_digests: set[str] = set()
+    kept_phashes = _KeptPhashIndex(phash_threshold)
+    kept = 0
+    removed = 0
+    for done, probe in enumerate(
+        _iter_frame_probes(frames, worker_count),
+        start=1,
+    ):
+        if probe.error:
+            raise RuntimeError(f"Failed to read image: {probe.path}: {probe.error}")
+        if probe.sha256 in seen_digests or (
+            probe.phash is not None and kept_phashes.matches(probe.phash)
+        ):
+            probe.path.unlink()
+            removed += 1
+        else:
+            seen_digests.add(probe.sha256)
+            if probe.phash is not None:
+                kept_phashes.add(probe.phash)
+            kept += 1
+        if on_progress is not None and (done % 1000 == 0 or done == total):
+            on_progress(done, total, kept, removed)
+    return DedupResult(kept=kept, removed=removed)
+
+
+@dataclass(frozen=True)
+class _FrameProbe:
+    path: Path
+    sha256: str
+    phash: int | None
+    error: str
+
+
+def _probe_frame(path: Path) -> _FrameProbe:
+    """Read one JPEG once and return its SHA-256 and 64-bit pHash."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return _FrameProbe(path, "", None, str(exc))
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            phash = int(str(imagehash.phash(image)), 16)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        return _FrameProbe(path, digest, None, str(exc))
+    return _FrameProbe(path, digest, phash, "")
+
+
+def _iter_frame_probes(frames: list[Path], workers: int):
+    """Yield probes in ``frames`` order. Workers only parallelize the probe."""
+    if workers <= 1 or len(frames) <= 1:
+        for path in frames:
+            yield _probe_frame(path)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(frames), _PROBE_CHUNK):
+            yield from pool.map(_probe_frame, frames[start : start + _PROBE_CHUNK])
+
+
+def _phash_bit_blocks(hamming_max: int) -> list[tuple[int, int]]:
+    """Split 64 bits into ``hamming_max + 1`` blocks.
+
+    Two hashes within this distance share at least one identical block.
+    """
+    block_count = hamming_max + 1
+    base, remainder = divmod(PHASH_BITS, block_count)
+    blocks: list[tuple[int, int]] = []
+    shift = 0
+    for index in range(block_count):
+        width = base + (1 if index < remainder else 0)
+        if width <= 0:
+            continue
+        blocks.append((shift, (1 << width) - 1))
+        shift += width
+    return blocks
+
+
+class _KeptPhashIndex:
+    """Exact or radius lookup over pHash values already kept, in insertion order."""
+
+    def __init__(self, hamming_max: int) -> None:
+        self.hamming_max = hamming_max
+        self._exact: set[int] = set()
+        self._blocks = (
+            _phash_bit_blocks(hamming_max) if 0 < hamming_max < PHASH_BITS else []
+        )
+        self._buckets: list[dict[int, list[int]]] = [
+            defaultdict(list) for _ in self._blocks
+        ]
+
+    def add(self, phash: int) -> None:
+        if self.hamming_max <= 0:
+            self._exact.add(phash)
+            return
+        for (shift, mask), bucket in zip(self._blocks, self._buckets, strict=True):
+            bucket[(phash >> shift) & mask].append(phash)
+
+    def matches(self, phash: int) -> bool:
+        if self.hamming_max <= 0:
+            return phash in self._exact
+        for (shift, mask), bucket in zip(self._blocks, self._buckets, strict=True):
+            for kept in bucket.get((phash >> shift) & mask, []):
+                if (phash ^ kept).bit_count() <= self.hamming_max:
+                    return True
+        return False
 
 
 def _renumber_selected_frames(save_dir: Path, prefix: str, freq: int) -> None:
