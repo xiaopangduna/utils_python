@@ -9,7 +9,7 @@
 - **ROS Bag 消息提取**：从 ROS bag 文件中提取指定话题的消息，并保存到指定目录。
 - **消息保存**：支持多种消息类型的保存，如图像消息保存为图片，其他消息保存为 JSON 文件。
 - **相机校准**：支持针孔相机与棋盘格的相机内参标定。
-- **视频处理**：支持视频帧提取、图像合并为视频。
+- **视频处理**：支持视频帧提取、图像合并为视频，以及把视频音轨转成 MP3。
 - **视频下载**：支持从 B 站下载视频，后续可扩展其他平台。
 - **文件处理**：支持批量文件重命名和复制。
 
@@ -115,6 +115,17 @@ lovely_utils video extract-frames \
   --freq 5
 ```
 
+#### 把视频转成 MP3
+
+需要本机已安装 `ffmpeg`。`--video` 可重复，规则与抽帧相同：传入文件就处理该文件；传入文件夹只扫这一层常见视频后缀。只导出第一条音轨，画面和烧在画面上的歌词都会丢掉。输出文件名是 `{视频名}.mp3`。同一批里视频同名时，后一个文件为 `{视频名}_2.mp3`、`{视频名}_3.mp3`。`--quality` 是 LAME VBR，范围 0 到 9，默认 2，数字越小音质越好。目标文件已存在时默认失败，传入 `--overwrite` 才会覆盖。
+
+```bash
+lovely_utils video to-mp3 \
+  --video /path/to/video.mp4 \
+  --video /path/to/video_folder \
+  --save-dir ./mp3
+```
+
 #### 下载 B 站视频
 
 需要本机已安装 `ffmpeg`。`--url` 可重复。`--quality` 可选 `best`、`1080p`、`720p`、`480p`。登录后的清晰度可通过 `--cookies` 传入 Netscape 格式 cookies 文件，或设置环境变量 `LOVELY_UTILS_BILIBILI_COOKIES`。
@@ -149,6 +160,7 @@ utils_python/
 │       ├── camera_calibration.py  # 相机标定工具
 │       ├── video/
 │       │   ├── video_processor.py # 视频处理工具
+│       │   ├── audio_extractor.py # 视频音轨转 MP3
 │       │   └── cli.py             # 视频命令行
 │       ├── download/
 │       │   ├── dispatcher.py      # 按 URL 选择平台
