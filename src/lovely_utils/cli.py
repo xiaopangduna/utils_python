@@ -10,6 +10,7 @@ _COMMAND_GROUPS = (
     ("lovely_utils.camera.cli", "camera", True),
     ("lovely_utils.video.cli", "video", False),
     ("lovely_utils.download.cli", "download", False),
+    ("lovely_utils.audio.cli", "audio", False),
 )
 
 for module_name, command_name, optional in _COMMAND_GROUPS:

@@ -11,6 +11,7 @@
 - **相机校准**：支持针孔相机与棋盘格的相机内参标定。
 - **视频处理**：支持视频帧提取、图像合并为视频，以及把视频音轨转成 MP3。
 - **视频下载**：支持从 B 站下载视频，后续可扩展其他平台。
+- **歌曲入库准备**：规范化歌名、人工审核、按总库去重，并给可入库的 MP3 / FLAC 补标签和歌词。
 - **文件处理**：支持批量文件重命名和复制。
 
 ---
@@ -137,6 +138,36 @@ lovely_utils download video \
   --quality best
 ```
 
+#### 整理歌曲并准备入库
+
+流程分三步，中间要人工改审核表。`--audio` 可重复；传入文件夹只扫这一层的 `.mp3` 和 `.flac`。多歌手会按拼音和字母排成固定顺序，避免同一首歌因为歌手对调被当成两首。默认总库是 `/mnt/e/A_All-File/0-娱乐类文件/Music/songs`，也可以传 `--library`，或设置环境变量 `LOVELY_UTILS_MUSIC_LIBRARY`。
+
+```bash
+# 1. 规范化歌名，生成审核表。此时不改音频文件。
+lovely_utils audio normalize \
+  --audio /path/to/song.mp3 \
+  --audio /path/to/incoming_folder \
+  --review ./review.csv
+```
+
+打开 `review.csv`，核对 `artist` 和 `title`，确认后把 `status` 改成 `approved`。
+
+```bash
+# 2. 用确认后的名字和总库、本批去重
+lovely_utils audio dedup \
+  --review ./review.csv \
+  --library "/mnt/e/A_All-File/0-娱乐类文件/Music/songs"
+```
+
+检查 `dedup_status` 和 `keep`。`upgrade` 表示库里是 MP3、新文件是 FLAC，需要把 `keep` 改成 `yes` 或 `no`。
+
+```bash
+# 3. 只给 keep=yes 的歌补标签和内嵌歌词，输出到待入库目录
+lovely_utils audio tag \
+  --review ./review.csv \
+  --save-dir ./ready-to-library
+```
+
 ---
 
 ### Python 脚本调用
@@ -166,6 +197,11 @@ utils_python/
 │       │   ├── dispatcher.py      # 按 URL 选择平台
 │       │   ├── cli.py             # 下载命令行
 │       │   └── bilibili/          # B 站下载
+│       ├── audio/
+│       │   ├── filename.py        # 规范化歌名和歌手顺序
+│       │   ├── library.py         # 总库去重
+│       │   ├── workflow.py        # 审核、去重、打标签
+│       │   └── cli.py             # 歌曲命令行
 │       └── file_processor.py      # 文件处理工具
 ├── test/
 │   └── ros/
