@@ -4,10 +4,15 @@ from pathlib import Path
 
 import typer
 
+from .bilibili.cookies import default_cookies_path
 from .bilibili.login import ensure_bilibili_login
+from .bilibili.search import BilibiliSearcher
+from .catalog import parse_iso_date
+from .collect import collect_videos
 from .dispatcher import download_video
 from .inputs import collect_download_urls
 from .models import QUALITIES, Quality
+from .table_download import download_from_table
 
 app = typer.Typer(name="download")
 
@@ -81,7 +86,9 @@ def video(
     """Download videos with or without a Bilibili login."""
     if quality not in QUALITIES:
         allowed = ", ".join(QUALITIES)
-        typer.secho(f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED)
+        typer.secho(
+            f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED
+        )
         raise typer.Exit(code=1)
 
     selected_quality: Quality = quality  # type: ignore[assignment]
@@ -137,4 +144,170 @@ def video(
 
     typer.echo(f"done: {succeeded} succeeded, {len(failed)} failed")
     if failed:
+        raise typer.Exit(code=1)
+
+
+def _resolve_search_cookies(
+    cookies: Path | None,
+    login: bool,
+) -> Path | None:
+    if login:
+        return ensure_bilibili_login(
+            cookies,
+            on_status=lambda message: typer.echo(message),
+        )
+    if cookies is not None:
+        return cookies
+    default_path = default_cookies_path()
+    if default_path.is_file():
+        return default_path
+    return None
+
+
+@app.command("collect")
+def collect(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        help="Series workbook path, for example 婴儿.xlsx.",
+    ),
+    keyword: list[str] = typer.Option(
+        ...,
+        "--keyword",
+        help="Search keyword. Repeat to collect more than one word.",
+    ),
+    date_from: str = typer.Option(
+        ...,
+        "--from",
+        help="Start date, YYYY-MM-DD. The range is searched one day at a time.",
+    ),
+    date_to: str = typer.Option(
+        ...,
+        "--to",
+        help="End date, YYYY-MM-DD, inclusive.",
+    ),
+    platform: str = typer.Option(
+        "bilibili",
+        "--platform",
+        help="Search platform. The first version supports bilibili.",
+    ),
+    login: bool = typer.Option(
+        False,
+        "--login/--no-login",
+        help="Use a logged-in Bilibili session while searching.",
+    ),
+    cookies: Path | None = typer.Option(
+        None,
+        "--cookies",
+        exists=False,
+        dir_okay=False,
+        help="Netscape cookies file used for search requests.",
+    ),
+):
+    """Search videos by keyword and day, then write the series workbook."""
+    if platform != "bilibili":
+        typer.secho(
+            f"collect currently supports bilibili, got {platform}",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=1)
+    try:
+        start = parse_iso_date(date_from)
+        end = parse_iso_date(date_to)
+        search_cookies = _resolve_search_cookies(cookies, login)
+        result = collect_videos(
+            task,
+            keyword,
+            start,
+            end,
+            BilibiliSearcher(search_cookies),
+            on_status=lambda message: typer.echo(message),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        "collect done: "
+        f"searched {result.searched}, skipped {result.skipped}, "
+        f"new {result.new_videos}, truncated {result.truncated}, "
+        f"failed {result.failed}"
+    )
+    typer.echo(f"wrote {result.task_path}")
+    typer.echo("Review the videos sheet and set keep to yes or no.")
+    if result.failed:
+        raise typer.Exit(code=1)
+
+
+@app.command("from-table")
+def from_table(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        exists=False,
+        dir_okay=False,
+        help="Series workbook with reviewed keep values.",
+    ),
+    save_dir: Path = typer.Option(
+        ...,
+        "--save-dir",
+        file_okay=False,
+        help="Directory to save downloaded videos.",
+    ),
+    quality: str = typer.Option(
+        "best",
+        "--quality",
+        help="best, 4k, 1080p, 720p, or 480p.",
+    ),
+    login: bool = typer.Option(
+        False,
+        "--login/--no-login",
+        help="Use the logged-in path. Scans a QR code when no valid session exists.",
+    ),
+    cookies: Path | None = typer.Option(
+        None,
+        "--cookies",
+        exists=False,
+        dir_okay=False,
+        help="Netscape cookies file. On the login path this is also the save location.",
+    ),
+):
+    """Download keep=yes rows from a series workbook and write status back."""
+    if quality not in QUALITIES:
+        allowed = ", ".join(QUALITIES)
+        typer.secho(
+            f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED
+        )
+        raise typer.Exit(code=1)
+
+    selected_quality: Quality = quality  # type: ignore[assignment]
+    shared_cookies = cookies
+    if login:
+        try:
+            shared_cookies = ensure_bilibili_login(
+                cookies,
+                on_status=lambda message: typer.echo(message),
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(code=1) from exc
+
+    try:
+        result = download_from_table(
+            task,
+            save_dir,
+            quality=selected_quality,
+            cookies=shared_cookies,
+            on_status=lambda message: typer.echo(message),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        "done: "
+        f"{result.succeeded} succeeded, {result.failed} failed, "
+        f"{result.skipped} skipped, {result.pending_review} pending review"
+    )
+    if result.failed:
         raise typer.Exit(code=1)

@@ -10,7 +10,7 @@
 - **消息保存**：支持多种消息类型的保存，如图像消息保存为图片，其他消息保存为 JSON 文件。
 - **相机校准**：支持针孔相机与棋盘格的相机内参标定。
 - **视频处理**：支持视频帧提取、图像合并为视频，以及把视频音轨转成 MP3。
-- **视频下载**：支持从 B 站下载视频，后续可扩展其他平台。
+- **视频下载**：支持从 B 站下载视频，后续可扩展其他平台。系列任务可以按关键词和日期收集到 Excel，人工筛选后再按表下载。
 - **歌曲入库准备**：规范化歌名、人工审核、按总库去重，并给可入库的 MP3 / FLAC 补标签和歌词。
 - **文件处理**：支持批量文件重命名和复制。
 
@@ -159,6 +159,30 @@ lovely_utils download video \
   --login
 ```
 
+#### 按系列收集并下载
+
+一个系列任务维护一个 Excel，例如 `婴儿.xlsx`。工作簿里有三张表：`videos` 记录视频，`searches` 记录每天每个关键词是否搜过，`stats` 用公式统计审核和下载进度。视频按 `platform + video_id` 去重。检索按天拆开，避免单个关键词一次最多约 1000 条导致漏结果。已经 `done` 或 `truncated` 的日期会跳过；当天的搜索记为 `partial`，之后可以再跑同一天补新视频。某一天仍然顶满上限时记为 `truncated`，需要换更具体的关键词。
+
+```bash
+lovely_utils download collect \
+  --task 婴儿.xlsx \
+  --keyword 婴儿 \
+  --keyword 宝宝 \
+  --from 2026-10-01 \
+  --to 2026-10-31
+```
+
+打开 `婴儿.xlsx`，在 `videos` 表把要下载的行的 `keep` 改成 `yes`，不要的改成 `no`。`keep` 仍为 `pending` 的行不会下载。
+
+```bash
+lovely_utils download from-table \
+  --task 婴儿.xlsx \
+  --save-dir ./downloads/婴儿 \
+  --quality best
+```
+
+下载成功后会回写 `status`、`path` 和 `downloaded_at`。失败行会留下 `error`，下次再跑会重试。原来的 `--url` / `--url-file` 仍然可用于临时下载。第一期收集只支持 B 站，表里保留了 `platform` 列，便于以后加其他平台。
+
 #### 整理歌曲并准备入库
 
 流程分三步，中间要人工改审核表。`--audio` 可重复；传入文件夹只扫这一层的 `.mp3` 和 `.flac`。多歌手会按拼音和字母排成固定顺序，避免同一首歌因为歌手对调被当成两首。默认总库是 `/mnt/e/A_All-File/0-娱乐类文件/Music/songs`，也可以传 `--library`，或设置环境变量 `LOVELY_UTILS_MUSIC_LIBRARY`。
@@ -216,8 +240,12 @@ utils_python/
 │       │   └── cli.py             # 视频命令行
 │       ├── download/
 │       │   ├── dispatcher.py      # 按 URL 选择平台
+│       │   ├── catalog.py         # 系列任务的视频和检索记录
+│       │   ├── workbook.py        # Excel 读写
+│       │   ├── collect.py         # 按天检索并写入工作簿
+│       │   ├── table_download.py  # 按审核表下载并回写状态
 │       │   ├── cli.py             # 下载命令行
-│       │   └── bilibili/          # B 站下载
+│       │   └── bilibili/          # B 站下载和搜索
 │       ├── audio/
 │       │   ├── filename.py        # 规范化歌名和歌手顺序
 │       │   ├── library.py         # 总库去重
