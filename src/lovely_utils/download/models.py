@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-Quality = Literal["best", "1080p", "720p", "480p"]
-QUALITIES: tuple[Quality, ...] = ("best", "1080p", "720p", "480p")
+Quality = Literal["best", "4k", "1080p", "720p", "480p"]
+QUALITIES: tuple[Quality, ...] = ("best", "4k", "1080p", "720p", "480p")
 
 
 @dataclass(frozen=True)

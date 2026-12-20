@@ -4,18 +4,55 @@ from pathlib import Path
 
 import typer
 
+from .bilibili.login import ensure_bilibili_login
 from .dispatcher import download_video
+from .inputs import collect_download_urls
 from .models import QUALITIES, Quality
 
 app = typer.Typer(name="download")
 
 
+@app.command("login")
+def login(
+    cookies: Path | None = typer.Option(
+        None,
+        "--cookies",
+        exists=False,
+        dir_okay=False,
+        help="Where to save the Netscape cookies file.",
+    ),
+    relogin: bool = typer.Option(
+        False,
+        "--relogin",
+        help="Ignore a saved session and scan a new QR code.",
+    ),
+):
+    """Log in to Bilibili with a QR code and save the session."""
+    try:
+        path = ensure_bilibili_login(
+            cookies,
+            on_status=lambda message: typer.echo(message),
+            relogin=relogin,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.secho(f"logged in: {path}", fg=typer.colors.GREEN)
+
+
 @app.command("video")
 def video(
-    url: list[str] = typer.Option(
-        ...,
+    url: list[str] | None = typer.Option(
+        None,
         "--url",
         help="Video page URL. Repeat to download more than one.",
+    ),
+    url_file: list[Path] | None = typer.Option(
+        None,
+        "--url-file",
+        exists=False,
+        dir_okay=False,
+        help="Text file with one URL per line. Repeat to load more than one file.",
     ),
     save_dir: Path = typer.Option(
         ...,
@@ -26,27 +63,49 @@ def video(
     quality: str = typer.Option(
         "best",
         "--quality",
-        help="best, 1080p, 720p, or 480p.",
+        help="best, 4k, 1080p, 720p, or 480p.",
+    ),
+    login: bool = typer.Option(
+        False,
+        "--login/--no-login",
+        help="Use the logged-in path. Scans a QR code when no valid session exists.",
     ),
     cookies: Path | None = typer.Option(
         None,
         "--cookies",
         exists=False,
         dir_okay=False,
-        help="Netscape cookies file. Falls back to LOVELY_UTILS_BILIBILI_COOKIES.",
+        help="Netscape cookies file. On the login path this is also the save location.",
     ),
 ):
-    """Download one or more videos from a supported platform."""
+    """Download videos with or without a Bilibili login."""
     if quality not in QUALITIES:
         allowed = ", ".join(QUALITIES)
         typer.secho(f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED)
         raise typer.Exit(code=1)
 
     selected_quality: Quality = quality  # type: ignore[assignment]
-    total = len(url)
+    try:
+        urls = collect_download_urls(url, url_file)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+    total = len(urls)
     failed: list[tuple[str, str]] = []
     succeeded = 0
-    for index, item in enumerate(url, start=1):
+    shared_cookies = cookies
+    if login:
+        try:
+            shared_cookies = ensure_bilibili_login(
+                cookies,
+                on_status=lambda message: typer.echo(message),
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(code=1) from exc
+
+    for index, item in enumerate(urls, start=1):
         typer.echo(f"[{index}/{total}] {item}")
         last_status = ""
 
@@ -62,7 +121,8 @@ def video(
                 item,
                 save_dir,
                 quality=selected_quality,
-                cookies=cookies,
+                cookies=shared_cookies,
+                login=False,
                 on_progress=report,
             )
         except (FileNotFoundError, RuntimeError, ValueError) as exc:

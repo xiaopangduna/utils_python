@@ -13,6 +13,7 @@ dependencies = [
     "opencv-python>=4.13.0.92,<5",
     "pypinyin>=0.55.0",
     "PyX>=0.16",
+    "qrcode>=8.0",
     "reportlab>=4.4",
     "rosbags>=0.10.10,<0.11",
     "rosbags-image>=0.10.2,<0.11",

@@ -129,13 +129,34 @@ lovely_utils video to-mp3 \
 
 #### 下载 B 站视频
 
-需要本机已安装 `ffmpeg`。`--url` 可重复。`--quality` 可选 `best`、`1080p`、`720p`、`480p`。登录后的清晰度可通过 `--cookies` 传入 Netscape 格式 cookies 文件，或设置环境变量 `LOVELY_UTILS_BILIBILI_COOKIES`。
+需要本机已安装 `ffmpeg`。`--url` 可重复。批量下载可以把链接写进文本文件，一行一个 URL，空行和 `#` 开头的注释会跳过，重复链接只保留第一次。`--url` 和 `--url-file` 可以一起用。`--quality` 可选 `best`、`4k`、`1080p`、`720p`、`480p`。
+
+不登录下载：
 
 ```bash
 lovely_utils download video \
   --url "https://www.bilibili.com/video/BV1v841147Cb" \
   --save-dir ./downloads \
   --quality best
+```
+
+```bash
+lovely_utils download video \
+  --url-file urls.txt \
+  --save-dir ./downloads \
+  --quality best
+```
+
+登录下载：先扫码，或在下载时加 `--login`。没有有效会话时会生成二维码，用手机 B 站 App 扫描确认。登录态默认保存在 `~/.config/lovely_utils/bilibili-cookies.txt`，也可以用 `--cookies` 或环境变量 `LOVELY_UTILS_BILIBILI_COOKIES` 指定路径。
+
+```bash
+lovely_utils download login
+
+lovely_utils download video \
+  --url "https://www.bilibili.com/video/BV1v841147Cb" \
+  --save-dir ./downloads \
+  --quality best \
+  --login
 ```
 
 #### 整理歌曲并准备入库

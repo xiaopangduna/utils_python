@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 from pathlib import Path
 
@@ -11,27 +10,17 @@ from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..base import ProgressCallback
 from ..models import QUALITIES, DownloadRequest, DownloadResult, Quality
+from .cookies import require_cookies_file
 from .urls import is_bilibili_url
-
-COOKIES_ENV = "LOVELY_UTILS_BILIBILI_COOKIES"
 
 # Prefer separate video+audio streams, then fall back to a combined file.
 _QUALITY_FORMATS: dict[Quality, str] = {
     "best": "bv*+ba/b",
+    "4k": "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
     "1080p": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
     "720p": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
     "480p": "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
 }
-
-
-def resolve_cookies_path(cookies: Path | None) -> Path | None:
-    """Return an explicit cookies path, or the environment fallback."""
-    if cookies is not None:
-        return cookies.expanduser()
-    env_value = os.environ.get(COOKIES_ENV)
-    if not env_value:
-        return None
-    return Path(env_value).expanduser()
 
 
 def format_for_quality(quality: str) -> str:
@@ -45,14 +34,6 @@ def format_for_quality(quality: str) -> str:
 def _require_ffmpeg() -> None:
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg must be installed and on PATH")
-
-
-def _require_cookies_file(cookies: Path | None) -> Path | None:
-    if cookies is None:
-        return None
-    if not cookies.is_file():
-        raise FileNotFoundError(f"Cookies file does not exist: {cookies}")
-    return cookies
 
 
 def _output_path(info: dict) -> Path:
@@ -104,7 +85,7 @@ class BilibiliDownloader:
         if not self.supports(url):
             raise ValueError(f"Not a Bilibili URL: {url}")
         _require_ffmpeg()
-        cookies = _require_cookies_file(resolve_cookies_path(request.cookies))
+        cookies = require_cookies_file(request.cookies)
         save_dir = request.save_dir.expanduser()
         save_dir.mkdir(parents=True, exist_ok=True)
 

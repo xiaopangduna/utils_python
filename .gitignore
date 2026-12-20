@@ -3,6 +3,7 @@ tmp/
 output/
 downloads/
 cookies.txt
+bilibili-login-qr.png
 *.bin
 
 # Byte-compiled / optimized / DLL files
