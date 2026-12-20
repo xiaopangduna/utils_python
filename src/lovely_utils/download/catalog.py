@@ -13,6 +13,10 @@ VIDEO_FIELDS = (
     "platform",
     "video_id",
     "url",
+    "cover",
+    "relevance",
+    "keep",
+    "status",
     "title",
     "author",
     "tags",
@@ -20,13 +24,12 @@ VIDEO_FIELDS = (
     "pubdate",
     "duration",
     "play",
-    "keep",
-    "status",
     "path",
     "error",
     "first_seen_at",
     "downloaded_at",
     "note",
+    "cover_url",
 )
 SEARCH_FIELDS = (
     "platform",
@@ -45,6 +48,12 @@ KEEP_PENDING = "pending"
 KEEP_YES = "yes"
 KEEP_NO = "no"
 KEEP_VALUES = frozenset({KEEP_PENDING, KEEP_YES, KEEP_NO})
+
+RELEVANCE_MIN = 1
+RELEVANCE_MAX = 5
+RELEVANCE_VALUES = tuple(
+    str(score) for score in range(RELEVANCE_MIN, RELEVANCE_MAX + 1)
+)
 
 STATUS_PENDING = "pending"
 STATUS_DOWNLOADED = "downloaded"
@@ -76,6 +85,9 @@ class VideoRow:
     pubdate: str
     duration: str
     play: str
+    cover: str = ""
+    cover_url: str = ""
+    relevance: str = ""
     keep: str = KEEP_PENDING
     status: str = STATUS_PENDING
     path: str = ""
@@ -124,6 +136,7 @@ class SearchHit:
     pubdate: str
     duration: str
     play: str
+    cover_url: str = ""
 
 
 @dataclass
@@ -210,6 +223,11 @@ def normalize_keep(value: str) -> str:
     return cleaned or KEEP_PENDING
 
 
+def normalize_relevance(value: str) -> str:
+    """Return a stripped relevance score, or empty when the cell is blank."""
+    return value.strip()
+
+
 def normalize_status(value: str) -> str:
     """Return a lowercase status value, defaulting empty cells to pending."""
     cleaned = value.strip().lower()
@@ -229,6 +247,8 @@ def video_from_hit(hit: SearchHit, keyword: str, seen_at: str) -> VideoRow:
         pubdate=hit.pubdate,
         duration=hit.duration,
         play=hit.play,
+        cover_url=hit.cover_url,
+        relevance="",
         keep=KEEP_PENDING,
         status=STATUS_PENDING,
         first_seen_at=seen_at,
@@ -245,6 +265,8 @@ def merge_video(existing: VideoRow, hit: SearchHit, keyword: str) -> VideoRow:
     existing.duration = hit.duration or existing.duration
     existing.play = hit.play or existing.play
     existing.url = hit.url or existing.url
+    existing.cover_url = hit.cover_url or existing.cover_url
+    existing.relevance = normalize_relevance(existing.relevance)
     existing.keep = normalize_keep(existing.keep)
     existing.status = normalize_status(existing.status)
     return existing

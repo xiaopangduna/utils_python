@@ -161,7 +161,7 @@ lovely_utils download video \
 
 #### 按系列收集并下载
 
-一个系列任务维护一个 Excel，例如 `婴儿.xlsx`。工作簿里有三张表：`videos` 记录视频，`searches` 记录每天每个关键词是否搜过，`stats` 用公式统计审核和下载进度。视频按 `platform + video_id` 去重。检索按天拆开，避免单个关键词一次最多约 1000 条导致漏结果。已经 `done` 或 `truncated` 的日期会跳过；当天的搜索记为 `partial`，之后可以再跑同一天补新视频。某一天仍然顶满上限时记为 `truncated`，需要换更具体的关键词。
+一个系列任务维护一个 Excel，例如 `婴儿.xlsx`。工作簿里有三张表：`videos` 记录视频，`searches` 记录每天每个关键词是否搜过，`stats` 用公式统计审核和下载进度。视频按 `platform + video_id` 去重。检索按天拆开，避免单个关键词一次最多约 1000 条导致漏结果。已经 `done` 或 `truncated` 的日期会跳过；当天的搜索记为 `partial`，之后可以再跑同一天补新视频。某一天仍然顶满上限时记为 `truncated`，需要换更具体的关键词。检索默认比较慢：翻页间隔 3 秒，两天之间 5 秒，两个关键词之间至少 8 秒。遇到 B 站 `412` 这类限流时，脚本会等待并重试当前请求，不会把后面的日期直接打成失败。封面会下载到任务文件旁边的 `{任务名}.covers` 目录，并嵌入 `videos` 表。
 
 ```bash
 lovely_utils download collect \
@@ -172,7 +172,7 @@ lovely_utils download collect \
   --to 2026-10-31
 ```
 
-打开 `婴儿.xlsx`，在 `videos` 表把要下载的行的 `keep` 改成 `yes`，不要的改成 `no`。`keep` 仍为 `pending` 的行不会下载。
+打开 `婴儿.xlsx`，在 `videos` 表里先看 `cover` 封面，再点 `url` 核对原视频。链接后面依次是 `cover`、`relevance`、`keep`、`status`：`relevance` 填 1 到 5，表示和目标的相关程度；要下载的行把 `keep` 改成 `yes`，不要的改成 `no`。`url` 列是可点击的超链接。`keep` 仍为 `pending` 的行不会下载。下次继续收集时，仍然传入同一个 `--task 婴儿.xlsx`，脚本会加载已有记录，跳过已经完成的检索，补下缺失封面，并保留你改过的 `relevance`、`keep` 和 `note`。`--search-delay` 和 `--cover-delay` 可以再放慢或加快间隔。
 
 ```bash
 lovely_utils download from-table \
@@ -181,7 +181,7 @@ lovely_utils download from-table \
   --quality best
 ```
 
-下载成功后会回写 `status`、`path` 和 `downloaded_at`。失败行会留下 `error`，下次再跑会重试。原来的 `--url` / `--url-file` 仍然可用于临时下载。第一期收集只支持 B 站，表里保留了 `platform` 列，便于以后加其他平台。
+下载默认每个视频之间等待 10 秒，可用 `--download-delay` 调整。遇到限流或临时网络错误时，会等待并重试当前视频。下载成功后会回写 `status`、`path` 和 `downloaded_at`。确认无法下载的行会留下 `error`，下次再跑会重试。原来的 `--url` / `--url-file` 仍然可用于临时下载。第一期收集只支持 B 站，表里保留了 `platform` 列，便于以后加其他平台。
 
 #### 整理歌曲并准备入库
 
@@ -243,6 +243,8 @@ utils_python/
 │       │   ├── catalog.py         # 系列任务的视频和检索记录
 │       │   ├── workbook.py        # Excel 读写
 │       │   ├── collect.py         # 按天检索并写入工作簿
+│       │   ├── covers.py          # 封面下载和本地缓存
+│       │   ├── pace.py            # 限速、等待和失败重试
 │       │   ├── table_download.py  # 按审核表下载并回写状态
 │       │   ├── cli.py             # 下载命令行
 │       │   └── bilibili/          # B 站下载和搜索

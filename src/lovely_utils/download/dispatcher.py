@@ -62,7 +62,9 @@ def download_video(
     cookies_path = Path(cookies) if cookies is not None else None
     if login:
         if not is_bilibili_url(url):
-            raise ValueError(f"Login download is only supported for Bilibili URLs: {url}")
+            raise ValueError(
+                f"Login download is only supported for Bilibili URLs: {url}"
+            )
         cookies_path = ensure_bilibili_login(cookies_path, on_status=on_status)
 
     request = DownloadRequest(

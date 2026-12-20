@@ -92,7 +92,9 @@ def test_download_cli_rejects_unknown_quality(tmp_path: Path):
     assert "quality must be one of" in result.stdout
 
 
-def test_download_video_uses_bilibili_adapter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_download_video_uses_bilibili_adapter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     saved = tmp_path / "clip.mp4"
     saved.write_bytes(b"fake")
 
@@ -274,7 +276,15 @@ def test_download_cli_reads_url_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     )
     downloaded: list[str] = []
 
-    def fake_download(url, save_dir, quality="best", cookies=None, login=False, on_progress=None, on_status=None):
+    def fake_download(
+        url,
+        save_dir,
+        quality="best",
+        cookies=None,
+        login=False,
+        on_progress=None,
+        on_status=None,
+    ):
         from lovely_utils.download.models import DownloadResult
 
         downloaded.append(url)
@@ -296,6 +306,8 @@ def test_download_cli_reads_url_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             str(url_file),
             "--save-dir",
             str(tmp_path / "out"),
+            "--download-delay",
+            "0",
         ],
     )
     assert result.exit_code == 0

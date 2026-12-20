@@ -106,7 +106,9 @@ def poll_qr_login(qrcode_key: str) -> tuple[int, str, list[Cookie]]:
     opener = build_opener(HTTPCookieProcessor(cookie_jar))
     payload, cookie_jar = _open_json(opener, f"{POLL_URL}?{query}")
     data = payload.get("data") or {}
-    status = int(data.get("code") if data.get("code") is not None else payload.get("code") or -1)
+    status = int(
+        data.get("code") if data.get("code") is not None else payload.get("code") or -1
+    )
     message = str(data.get("message") or payload.get("message") or "")
     cookies = list(cookie_jar)
     if status == POLL_SUCCESS and not cookies:

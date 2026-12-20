@@ -39,7 +39,16 @@ def _hit(video_id: str, title: str = "clip") -> SearchHit:
         pubdate="2026-10-15 12:00:00",
         duration="1:23",
         play="10",
+        cover_url="https://i0.hdslb.com/bfs/archive/cover.jpg",
     )
+
+
+COLLECT_TEST_KWARGS = {
+    "search_delay": 0,
+    "keyword_delay": 0,
+    "cover_delay": 0,
+    "download_covers": False,
+}
 
 
 class FakeSearcher:
@@ -75,6 +84,7 @@ def test_parse_search_hit_strips_highlight_and_filters_day():
             "pubdate": begin + 10,
             "duration": "2:03",
             "play": 12,
+            "pic": "//i0.hdslb.com/bfs/archive/cover.jpg",
         },
         begin,
         end,
@@ -82,6 +92,7 @@ def test_parse_search_hit_strips_highlight_and_filters_day():
     assert hit is not None
     assert hit.title == "可爱婴儿"
     assert hit.url == "https://www.bilibili.com/video/BV1xx"
+    assert hit.cover_url == "https://i0.hdslb.com/bfs/archive/cover.jpg"
 
     outside = parse_search_hit(
         {
@@ -111,6 +122,7 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
             pubdate="2026-10-15 12:00:00",
             duration="1:00",
             play="8",
+            relevance="4",
             keep=KEEP_YES,
             note="ok",
         )
@@ -128,9 +140,90 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
     ]
     save_catalog(task, videos, searches)
     loaded_videos, loaded_searches = load_catalog(task)
+    assert loaded_videos[0].relevance == "4"
     assert loaded_videos[0].keep == KEEP_YES
     assert loaded_videos[0].note == "ok"
+    assert loaded_videos[0].url == "https://www.bilibili.com/video/BV1xx"
     assert loaded_searches[0].status == SEARCH_DONE
+
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(task)
+    headers = [cell.value for cell in workbook["videos"][1]]
+    assert headers[:7] == [
+        "platform",
+        "video_id",
+        "url",
+        "cover",
+        "relevance",
+        "keep",
+        "status",
+    ]
+    url_cell = workbook["videos"]["C2"]
+    assert url_cell.hyperlink is not None
+    assert url_cell.hyperlink.target == "https://www.bilibili.com/video/BV1xx"
+    assert workbook["videos"]["E2"].value == 4
+    workbook.close()
+
+
+def test_load_catalog_accepts_workbook_without_relevance(tmp_path: Path):
+    from openpyxl import Workbook
+
+    task = tmp_path / "旧表.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "videos"
+    sheet.append(
+        [
+            "platform",
+            "video_id",
+            "url",
+            "title",
+            "author",
+            "tags",
+            "keywords",
+            "pubdate",
+            "duration",
+            "play",
+            "keep",
+            "status",
+            "path",
+            "error",
+            "first_seen_at",
+            "downloaded_at",
+            "note",
+        ]
+    )
+    sheet.append(
+        [
+            "bilibili",
+            "BV1old",
+            "https://www.bilibili.com/video/BV1old",
+            "old clip",
+            "up",
+            "婴儿",
+            "婴儿",
+            "2026-10-15 12:00:00",
+            "1:00",
+            "8",
+            "yes",
+            "pending",
+            "",
+            "",
+            "",
+            "",
+            "legacy",
+        ]
+    )
+    workbook.save(task)
+    workbook.close()
+
+    videos, searches = load_catalog(task)
+    assert searches == []
+    assert videos[0].video_id == "BV1old"
+    assert videos[0].relevance == ""
+    assert videos[0].keep == KEEP_YES
+    assert videos[0].note == "legacy"
 
 
 def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
@@ -150,6 +243,7 @@ def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
         date(2026, 10, 15),
         searcher,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     videos, searches = load_catalog(task)
     assert result.new_videos == 2
@@ -173,8 +267,10 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
         date(2026, 10, 15),
         first,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     videos, searches = load_catalog(task)
+    videos[0].relevance = "5"
     videos[0].keep = KEEP_YES
     videos[0].note = "keep this"
     save_catalog(task, videos, searches)
@@ -189,11 +285,13 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
         date(2026, 10, 15),
         second,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     loaded, _ = load_catalog(task)
     assert result.skipped == 1
     assert second.calls == []
     assert loaded[0].video_id == "BV1aa"
+    assert loaded[0].relevance == "5"
     assert loaded[0].keep == KEEP_YES
     assert loaded[0].note == "keep this"
 
@@ -210,6 +308,7 @@ def test_collect_marks_today_partial_and_retries(tmp_path: Path):
         date(2026, 10, 16),
         first,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     _, searches = load_catalog(task)
     assert searches[0].status == SEARCH_PARTIAL
@@ -224,6 +323,7 @@ def test_collect_marks_today_partial_and_retries(tmp_path: Path):
         date(2026, 10, 16),
         second,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     videos, searches = load_catalog(task)
     assert result.skipped == 0
@@ -249,6 +349,7 @@ def test_collect_marks_truncated_day(tmp_path: Path):
         date(2026, 10, 15),
         searcher,
         today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
     )
     _, searches = load_catalog(task)
     assert result.truncated == 1
@@ -317,7 +418,9 @@ def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
             video_id="BV1yes",
         )
 
-    result = download_from_table(task, save_dir, download=fake_download)
+    result = download_from_table(
+        task, save_dir, download=fake_download, download_delay=0
+    )
     loaded, _ = load_catalog(task)
     by_id = {row.video_id: row for row in loaded}
     assert downloaded == ["https://www.bilibili.com/video/BV1yes"]
@@ -336,8 +439,11 @@ def test_download_cli_exposes_collect_and_from_table():
     assert collect_help.exit_code == 0
     assert "--keyword" in collect_help.stdout
     assert "--from" in collect_help.stdout
+    assert "--search-delay" in collect_help.stdout
+    assert "--cover-delay" in collect_help.stdout
     assert table_help.exit_code == 0
     assert "--task" in table_help.stdout
+    assert "--download-delay" in table_help.stdout
 
 
 def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -346,8 +452,11 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     class FakeBilibiliSearcher:
         platform = "bilibili"
 
-        def __init__(self, cookies=None):
+        def __init__(self, cookies=None, page_delay=0, on_status=None, sleeper=None):
             self.cookies = cookies
+            self.page_delay = page_delay
+            self.on_status = on_status
+            self.sleeper = sleeper
 
         def search_day(self, keyword: str, day: date) -> SearchDayResult:
             return SearchDayResult(hits=[_hit("BV1aa")])
@@ -355,6 +464,10 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.setattr(
         "lovely_utils.download.cli.BilibiliSearcher",
         FakeBilibiliSearcher,
+    )
+    monkeypatch.setattr(
+        "lovely_utils.download.collect.ensure_cover_file",
+        lambda *args, **kwargs: ("", ""),
     )
     result = runner.invoke(
         app,
@@ -369,6 +482,10 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             "2026-10-15",
             "--to",
             "2026-10-15",
+            "--search-delay",
+            "0",
+            "--cover-delay",
+            "0",
         ],
     )
     assert result.exit_code == 0, result.stdout
@@ -376,3 +493,99 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert videos[0].video_id == "BV1aa"
     assert searches[0].keyword == "婴儿"
     assert "Review the videos sheet" in result.stdout
+
+
+def test_backoff_seconds_caps_at_ten_minutes():
+    from lovely_utils.download.pace import backoff_seconds
+
+    assert backoff_seconds(1) == 30
+    assert backoff_seconds(2) == 60
+    assert backoff_seconds(5) == 600
+    assert backoff_seconds(9) == 600
+
+
+def test_call_with_retry_waits_for_retryable_error():
+    from lovely_utils.download.pace import call_with_retry
+
+    attempts = {"count": 0}
+    waits: list[float] = []
+
+    def action():
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise RuntimeError("Bilibili search HTTP 412 for url")
+        return "ok"
+
+    result = call_with_retry(
+        action,
+        "demo",
+        sleeper=waits.append,
+    )
+    assert result == "ok"
+    assert attempts["count"] == 3
+    assert waits[:2] == [30, 60]
+    assert waits[-1] == 30
+
+
+def test_ensure_cover_file_reuses_cache(tmp_path: Path):
+    from lovely_utils.download.covers import cover_file_for, ensure_cover_file
+
+    cover_dir = tmp_path / "covers"
+    cover_dir.mkdir()
+    cached = cover_file_for(cover_dir, "BV1xx")
+    cached.write_bytes(b"jpeg")
+    url, path = ensure_cover_file(
+        "BV1xx",
+        cover_dir,
+        cover_url="https://example.com/cover.jpg",
+        delay=0,
+        fetch_url=lambda video_id: (_ for _ in ()).throw(AssertionError(video_id)),
+    )
+    assert url == "https://example.com/cover.jpg"
+    assert path == str(cached)
+
+
+def test_collect_downloads_cover_and_embeds_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from PIL import Image
+
+    from lovely_utils.download.covers import cover_file_for
+
+    task = tmp_path / "婴儿.xlsx"
+    cover_dir = tmp_path / "婴儿.covers"
+
+    def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
+        path = cover_file_for(cover_dir_arg, video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (32, 18), color=(20, 80, 160)).save(path, format="JPEG")
+        return cover_url, str(path)
+
+    searcher = FakeSearcher(
+        {("婴儿", "2026-10-15"): SearchDayResult(hits=[_hit("BV1aa")])}
+    )
+    monkeypatch.setattr(
+        "lovely_utils.download.collect.ensure_cover_file",
+        fake_ensure,
+    )
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 15),
+        date(2026, 10, 15),
+        searcher,
+        today=date(2026, 10, 16),
+        search_delay=0,
+        keyword_delay=0,
+        cover_delay=0,
+        download_covers=True,
+    )
+    videos, _ = load_catalog(task)
+    assert videos[0].cover == str(cover_file_for(cover_dir, "BV1aa"))
+
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(task)
+    assert workbook["videos"]["D2"].value == str(cover_file_for(cover_dir, "BV1aa"))
+    assert workbook["videos"]._images
+    workbook.close()

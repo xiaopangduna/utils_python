@@ -17,7 +17,8 @@ from .catalog import (
     now_text,
 )
 from .dispatcher import download_video
-from .models import QUALITIES, Quality
+from .models import QUALITIES, DownloadResult, Quality
+from .pace import DOWNLOAD_DELAY_SECONDS, Sleeper, call_with_retry, sleep_seconds
 from .workbook import load_catalog, save_catalog
 
 ProgressCallback = Callable[[str], None]
@@ -42,6 +43,8 @@ def download_from_table(
     download: DownloadFunc = download_video,
     on_progress: ProgressCallback | None = None,
     on_status: ProgressCallback | None = None,
+    download_delay: float = DOWNLOAD_DELAY_SECONDS,
+    sleeper: Sleeper | None = None,
 ) -> TableDownloadResult:
     """Download ``keep=yes`` rows that are not already downloaded.
 
@@ -78,17 +81,24 @@ def download_from_table(
     targets = pending_download_rows(videos)
     total = len(targets)
     for index, row in enumerate(targets, start=1):
+        if index > 1:
+            sleep_seconds(download_delay, sleeper)
         label = f"[{index}/{total}] {row.video_id} {row.url}"
         if on_status is not None:
             on_status(label)
         try:
-            result = download(
-                row.url,
-                save_dir,
-                quality=quality,
-                cookies=cookies,
-                login=False,
-                on_progress=on_progress,
+            result = call_with_retry(
+                lambda current=row: download(
+                    current.url,
+                    save_dir,
+                    quality=quality,
+                    cookies=cookies,
+                    login=False,
+                    on_progress=on_progress,
+                ),
+                label=f"{row.video_id} {row.url}",
+                on_status=on_status,
+                sleeper=sleeper,
             )
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             row.status = STATUS_FAILED
@@ -98,6 +108,9 @@ def download_from_table(
             if on_status is not None:
                 on_status(f"{label} failed: {exc}")
             continue
+
+        if not isinstance(result, DownloadResult):
+            raise RuntimeError(f"Download returned an unexpected result for {row.url}")
 
         row.status = STATUS_DOWNLOADED
         row.path = str(result.path)

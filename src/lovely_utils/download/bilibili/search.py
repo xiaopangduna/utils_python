@@ -5,10 +5,8 @@ from __future__ import annotations
 import html
 import json
 import re
-import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import date
 from http.cookiejar import CookieJar, MozillaCookieJar
 from pathlib import Path
@@ -22,10 +20,20 @@ from ..catalog import (
     day_bounds,
     format_pubdate,
 )
+from ..covers import normalize_cover_url
+from ..pace import (
+    PAGE_DELAY_SECONDS,
+    Sleeper,
+    StatusCallback,
+    cooldown_after_limit,
+    is_retryable_api_code,
+    is_retryable_http,
+    sleep_seconds,
+    wait_for_retry,
+)
 
 SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
 HOME_URL = "https://www.bilibili.com"
-PAGE_DELAY_SECONDS = 1.0
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -65,6 +73,7 @@ def parse_search_hit(item: dict, begin: int, end: int) -> SearchHit | None:
         pubdate=format_pubdate(pub_ts) if pub_ts else "",
         duration=str(item.get("duration") or "").strip(),
         play="" if play is None else str(play),
+        cover_url=normalize_cover_url(str(item.get("pic") or "")),
     )
 
 
@@ -77,23 +86,30 @@ class BilibiliSearcher:
         self,
         cookies: Path | None = None,
         page_delay: float = PAGE_DELAY_SECONDS,
+        on_status: StatusCallback | None = None,
+        sleeper: Sleeper | None = None,
     ):
         self.cookies = cookies.expanduser() if cookies is not None else None
         self.page_delay = page_delay
+        self.on_status = on_status
+        self.sleeper = sleeper
         self._opener = None
 
     def search_day(self, keyword: str, day: date) -> SearchDayResult:
         """Return Bilibili videos published on ``day`` for ``keyword``.
 
+        Retryable blocks wait and retry the current page. The search does not
+        give up on HTTP 412 or temporary network errors.
+
         Raises:
-            RuntimeError: The search request failed or was blocked.
+            RuntimeError: The search request failed with a non-retryable error.
             FileNotFoundError: A cookies path was given but the file is missing.
         """
         cleaned = keyword.strip()
         if not cleaned:
             raise ValueError("Search keyword is empty")
         begin, end = day_bounds(day)
-        opener = self._ensure_opener()
+        self._ensure_opener()
         hits: list[SearchHit] = []
         seen: set[str] = set()
         truncated = False
@@ -101,7 +117,7 @@ class BilibiliSearcher:
         num_pages = 1
 
         while page <= num_pages and page <= SEARCH_PAGE_CAP:
-            payload = self._search_page(opener, cleaned, begin, end, page)
+            payload = self._search_page(cleaned, begin, end, page)
             data = payload.get("data") or {}
             if page == 1:
                 num_results = int(data.get("numResults") or 0)
@@ -123,8 +139,7 @@ class BilibiliSearcher:
             if page >= num_pages:
                 break
             page += 1
-            if self.page_delay > 0:
-                time.sleep(self.page_delay)
+            sleep_seconds(self.page_delay, self.sleeper)
 
         return SearchDayResult(hits=hits, truncated=truncated)
 
@@ -140,13 +155,11 @@ class BilibiliSearcher:
             for cookie in mozilla_jar:
                 jar.set_cookie(cookie)
         opener = build_opener(HTTPCookieProcessor(jar))
-        self._request(opener, HOME_URL)
+        self._request(opener, HOME_URL, label="bilibili home")
         self._opener = opener
         return opener
 
-    def _search_page(
-        self, opener, keyword: str, begin: int, end: int, page: int
-    ) -> dict:
+    def _search_page(self, keyword: str, begin: int, end: int, page: int) -> dict:
         params = {
             "search_type": "video",
             "keyword": keyword,
@@ -156,17 +169,29 @@ class BilibiliSearcher:
             "pubtime_end_s": str(end),
         }
         url = f"{SEARCH_URL}?{urllib.parse.urlencode(params)}"
-        payload = self._request_json(opener, url)
-        code = payload.get("code")
-        if code != 0:
-            raise RuntimeError(
-                f"Bilibili search failed for {keyword} page {page}: "
-                f"{payload.get('message') or payload}"
-            )
-        return payload
+        label = f"{keyword} page {page}"
+        attempt = 0
+        recovered = False
+        while True:
+            payload = self._request_json(url, label=label)
+            code = payload.get("code")
+            if code == 0:
+                if recovered:
+                    cooldown_after_limit(self.on_status, self.sleeper)
+                return payload
+            if not is_retryable_api_code(code):
+                raise RuntimeError(
+                    f"Bilibili search failed for {keyword} page {page}: "
+                    f"{payload.get('message') or payload}"
+                )
+            recovered = True
+            attempt += 1
+            self._opener = None
+            wait_for_retry(attempt, label, self.on_status, self.sleeper)
 
-    def _request_json(self, opener, url: str) -> dict:
-        body = self._request(opener, url)
+    def _request_json(self, url: str, label: str) -> dict:
+        opener = self._ensure_opener()
+        body = self._request(opener, url, label=label)
         try:
             payload = json.loads(body.decode("utf-8"))
         except json.JSONDecodeError as exc:
@@ -175,7 +200,7 @@ class BilibiliSearcher:
             raise RuntimeError(f"Bilibili search returned a non-object: {url}")
         return payload
 
-    def _request(self, opener, url: str) -> bytes:
+    def _request(self, opener, url: str, label: str) -> bytes:
         request = Request(
             url,
             headers={
@@ -183,10 +208,25 @@ class BilibiliSearcher:
                 "Referer": "https://search.bilibili.com",
             },
         )
-        try:
-            with opener.open(request, timeout=20) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Bilibili search HTTP {exc.code} for {url}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise RuntimeError(f"Bilibili search request failed: {url}: {exc}") from exc
+        attempt = 0
+        recovered = False
+        while True:
+            try:
+                with opener.open(request, timeout=20) as response:
+                    body = response.read()
+                if recovered:
+                    cooldown_after_limit(self.on_status, self.sleeper)
+                return body
+            except urllib.error.HTTPError as exc:
+                if not is_retryable_http(exc.code):
+                    raise RuntimeError(
+                        f"Bilibili search HTTP {exc.code} for {url}"
+                    ) from exc
+            except (urllib.error.URLError, TimeoutError):
+                pass
+            recovered = True
+            attempt += 1
+            wait_for_retry(attempt, label, self.on_status, self.sleeper)
+            if url != HOME_URL:
+                self._opener = None
+                opener = self._ensure_opener()

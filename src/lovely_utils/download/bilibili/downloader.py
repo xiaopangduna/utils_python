@@ -119,7 +119,9 @@ class BilibiliDownloader:
             ) from exc
 
         if not info:
-            raise RuntimeError(f"Failed to download {url} from {self.platform}: empty metadata")
+            raise RuntimeError(
+                f"Failed to download {url} from {self.platform}: empty metadata"
+            )
         if info.get("_type") == "playlist":
             entries = [entry for entry in info.get("entries") or [] if entry]
             if not entries:

@@ -11,7 +11,16 @@ from .catalog import parse_iso_date
 from .collect import collect_videos
 from .dispatcher import download_video
 from .inputs import collect_download_urls
-from .models import QUALITIES, Quality
+from .models import QUALITIES, DownloadResult, Quality
+from .pace import (
+    COVER_DELAY_SECONDS,
+    DOWNLOAD_DELAY_SECONDS,
+    KEYWORD_DELAY_SECONDS,
+    PAGE_DELAY_SECONDS,
+    SEARCH_DELAY_SECONDS,
+    call_with_retry,
+    sleep_seconds,
+)
 from .table_download import download_from_table
 
 app = typer.Typer(name="download")
@@ -82,6 +91,11 @@ def video(
         dir_okay=False,
         help="Netscape cookies file. On the login path this is also the save location.",
     ),
+    download_delay: float = typer.Option(
+        DOWNLOAD_DELAY_SECONDS,
+        "--download-delay",
+        help="Seconds to wait between video downloads.",
+    ),
 ):
     """Download videos with or without a Bilibili login."""
     if quality not in QUALITIES:
@@ -113,6 +127,8 @@ def video(
             raise typer.Exit(code=1) from exc
 
     for index, item in enumerate(urls, start=1):
+        if index > 1:
+            sleep_seconds(download_delay)
         typer.echo(f"[{index}/{total}] {item}")
         last_status = ""
 
@@ -124,17 +140,28 @@ def video(
             typer.echo(f"  [{current}/{count}] {status}")
 
         try:
-            result = download_video(
-                item,
-                save_dir,
-                quality=selected_quality,
-                cookies=shared_cookies,
-                login=False,
-                on_progress=report,
+            result = call_with_retry(
+                lambda url=item: download_video(
+                    url,
+                    save_dir,
+                    quality=selected_quality,
+                    cookies=shared_cookies,
+                    login=False,
+                    on_progress=report,
+                ),
+                label=item,
+                on_status=lambda message: typer.echo(message),
             )
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             failed.append((item, str(exc)))
             typer.secho(f"[{index}/{total}] failed: {exc}", fg=typer.colors.RED)
+            continue
+        if not isinstance(result, DownloadResult):
+            failed.append((item, "unexpected download result"))
+            typer.secho(
+                f"[{index}/{total}] failed: unexpected download result",
+                fg=typer.colors.RED,
+            )
             continue
         succeeded += 1
         typer.secho(
@@ -203,6 +230,16 @@ def collect(
         dir_okay=False,
         help="Netscape cookies file used for search requests.",
     ),
+    search_delay: float = typer.Option(
+        SEARCH_DELAY_SECONDS,
+        "--search-delay",
+        help="Seconds to wait between daily searches.",
+    ),
+    cover_delay: float = typer.Option(
+        COVER_DELAY_SECONDS,
+        "--cover-delay",
+        help="Seconds to wait between cover downloads.",
+    ),
 ):
     """Search videos by keyword and day, then write the series workbook."""
     if platform != "bilibili":
@@ -220,8 +257,15 @@ def collect(
             keyword,
             start,
             end,
-            BilibiliSearcher(search_cookies),
+            BilibiliSearcher(
+                search_cookies,
+                page_delay=PAGE_DELAY_SECONDS,
+                on_status=lambda message: typer.echo(message),
+            ),
             on_status=lambda message: typer.echo(message),
+            search_delay=search_delay,
+            keyword_delay=max(KEYWORD_DELAY_SECONDS, search_delay),
+            cover_delay=cover_delay,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
@@ -234,7 +278,9 @@ def collect(
         f"failed {result.failed}"
     )
     typer.echo(f"wrote {result.task_path}")
-    typer.echo("Review the videos sheet and set keep to yes or no.")
+    typer.echo(
+        "Review the videos sheet, score relevance from 1 to 5, and set keep to yes or no."
+    )
     if result.failed:
         raise typer.Exit(code=1)
 
@@ -271,6 +317,11 @@ def from_table(
         dir_okay=False,
         help="Netscape cookies file. On the login path this is also the save location.",
     ),
+    download_delay: float = typer.Option(
+        DOWNLOAD_DELAY_SECONDS,
+        "--download-delay",
+        help="Seconds to wait between video downloads.",
+    ),
 ):
     """Download keep=yes rows from a series workbook and write status back."""
     if quality not in QUALITIES:
@@ -299,6 +350,7 @@ def from_table(
             quality=selected_quality,
             cookies=shared_cookies,
             on_status=lambda message: typer.echo(message),
+            download_delay=download_delay,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)

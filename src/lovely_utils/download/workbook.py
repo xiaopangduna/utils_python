@@ -6,6 +6,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -17,6 +18,7 @@ from .catalog import (
     KEEP_NO,
     KEEP_PENDING,
     KEEP_YES,
+    RELEVANCE_VALUES,
     SEARCH_FIELDS,
     SEARCH_TRUNCATED,
     STATUS_DOWNLOADED,
@@ -27,6 +29,7 @@ from .catalog import (
     SearchRow,
     VideoRow,
     normalize_keep,
+    normalize_relevance,
     normalize_status,
 )
 
@@ -39,6 +42,9 @@ _HEADER_FONT = Font(color="FFFFFF", bold=True)
 _TRUNCATED_FILL = PatternFill("solid", fgColor="F4B183")
 _FAILED_FILL = PatternFill("solid", fgColor="F8CBAD")
 _YES_FILL = PatternFill("solid", fgColor="C6EFCE")
+_COVER_ROW_HEIGHT = 62
+_COVER_IMAGE_WIDTH = 96
+_COVER_IMAGE_HEIGHT = 54
 
 
 def load_catalog(path: Path) -> tuple[list[VideoRow], list[SearchRow]]:
@@ -103,7 +109,11 @@ def _read_videos(workbook: WorkbookType) -> list[VideoRow]:
         if SEARCHES_SHEET in workbook.sheetnames:
             return []
         raise ValueError("Catalog is missing the videos sheet")
-    rows = _read_table(workbook[VIDEOS_SHEET], VIDEO_FIELDS)
+    rows = _read_table(
+        workbook[VIDEOS_SHEET],
+        VIDEO_FIELDS,
+        optional_fields=("relevance", "cover", "cover_url"),
+    )
     videos: list[VideoRow] = []
     for raw in rows:
         video_id = raw["video_id"]
@@ -122,6 +132,9 @@ def _read_videos(workbook: WorkbookType) -> list[VideoRow]:
                 pubdate=raw["pubdate"],
                 duration=raw["duration"],
                 play=raw["play"],
+                cover=raw["cover"],
+                cover_url=raw["cover_url"],
+                relevance=normalize_relevance(raw["relevance"]),
                 keep=normalize_keep(raw["keep"]),
                 status=normalize_status(raw["status"]),
                 path=raw["path"],
@@ -159,17 +172,25 @@ def _read_searches(workbook: WorkbookType) -> list[SearchRow]:
     return searches
 
 
-def _read_table(sheet: Worksheet, fields: tuple[str, ...]) -> list[dict[str, str]]:
+def _read_table(
+    sheet: Worksheet,
+    fields: tuple[str, ...],
+    optional_fields: tuple[str, ...] = (),
+) -> list[dict[str, str]]:
     header_cells = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), None)
     if header_cells is None:
         raise ValueError(f"Sheet {sheet.title} is empty")
     headers = [_cell_text(value) for value in header_cells]
-    missing = [field for field in fields if field not in headers]
+    missing = [
+        field
+        for field in fields
+        if field not in headers and field not in optional_fields
+    ]
     if missing:
         raise ValueError(
             f"Sheet {sheet.title} is missing columns: {', '.join(missing)}"
         )
-    index = {name: headers.index(name) for name in fields}
+    index = {name: headers.index(name) if name in headers else None for name in fields}
     rows: list[dict[str, str]] = []
     for values in sheet.iter_rows(min_row=2, values_only=True):
         if values is None or all(
@@ -177,7 +198,14 @@ def _read_table(sheet: Worksheet, fields: tuple[str, ...]) -> list[dict[str, str
         ):
             continue
         rows.append(
-            {field: _cell_text(_value_at(values, index[field])) for field in fields}
+            {
+                field: (
+                    ""
+                    if index[field] is None
+                    else _cell_text(_value_at(values, index[field]))
+                )
+                for field in fields
+            }
         )
     return rows
 
@@ -207,6 +235,10 @@ def _write_videos(sheet: Worksheet, videos: list[VideoRow]) -> None:
             video.platform,
             video.video_id,
             video.url,
+            video.cover,
+            _maybe_int(video.relevance),
+            video.keep,
+            video.status,
             video.title,
             video.author,
             video.tags,
@@ -214,28 +246,40 @@ def _write_videos(sheet: Worksheet, videos: list[VideoRow]) -> None:
             video.pubdate,
             video.duration,
             _maybe_int(video.play),
-            video.keep,
-            video.status,
             video.path,
             video.error,
             video.first_seen_at,
             video.downloaded_at,
             video.note,
+            video.cover_url,
         ]
         for column, value in enumerate(values, start=1):
             sheet.cell(row_index, column, value)
+        _set_url_hyperlink(sheet, row_index, video.url)
+        _set_cover_image(sheet, row_index, video.cover)
+        _set_path_hyperlink(sheet, row_index, video.path)
+        if video.cover:
+            sheet.row_dimensions[row_index].height = _COVER_ROW_HEIGHT
     _finish_table(sheet, VIDEO_FIELDS, len(videos))
+    relevance_column = get_column_letter(VIDEO_FIELDS.index("relevance") + 1)
     keep_column = get_column_letter(VIDEO_FIELDS.index("keep") + 1)
     status_column = get_column_letter(VIDEO_FIELDS.index("status") + 1)
     last_row = max(len(videos) + 1, 2)
-    keep_range = f"{keep_column}2:{keep_column}{max(last_row, 5000)}"
-    validation = DataValidation(
+    edit_last_row = max(last_row, 5000)
+    relevance_validation = DataValidation(
+        type="list",
+        formula1=f'"{",".join(RELEVANCE_VALUES)}"',
+        allow_blank=True,
+    )
+    relevance_validation.add(f"{relevance_column}2:{relevance_column}{edit_last_row}")
+    sheet.add_data_validation(relevance_validation)
+    keep_validation = DataValidation(
         type="list",
         formula1=f'"{KEEP_PENDING},{KEEP_YES},{KEEP_NO}"',
         allow_blank=True,
     )
-    validation.add(keep_range)
-    sheet.add_data_validation(validation)
+    keep_validation.add(f"{keep_column}2:{keep_column}{edit_last_row}")
+    sheet.add_data_validation(keep_validation)
     sheet.conditional_formatting.add(
         f"{keep_column}2:{keep_column}{last_row}",
         FormulaRule(formula=[f'{keep_column}2="{KEEP_YES}"'], fill=_YES_FILL),
@@ -250,20 +294,23 @@ def _write_videos(sheet: Worksheet, videos: list[VideoRow]) -> None:
             "A": 12,
             "B": 16,
             "C": 46,
-            "D": 42,
-            "E": 18,
-            "F": 28,
-            "G": 18,
-            "H": 20,
-            "I": 10,
-            "J": 10,
-            "K": 10,
-            "L": 12,
-            "M": 36,
-            "N": 28,
-            "O": 20,
-            "P": 20,
-            "Q": 24,
+            "D": 16,
+            "E": 12,
+            "F": 10,
+            "G": 12,
+            "H": 42,
+            "I": 18,
+            "J": 28,
+            "K": 18,
+            "L": 20,
+            "M": 10,
+            "N": 10,
+            "O": 36,
+            "P": 28,
+            "Q": 20,
+            "R": 20,
+            "S": 24,
+            "T": 36,
         },
     )
 
@@ -320,15 +367,38 @@ def _write_stats(sheet: Worksheet) -> None:
     sheet["A1"] = "metric"
     sheet["B1"] = "value"
     _style_header_row(sheet, 2)
+    keep_column = get_column_letter(VIDEO_FIELDS.index("keep") + 1)
+    status_column = get_column_letter(VIDEO_FIELDS.index("status") + 1)
     rows = [
         ("videos_total", f"=COUNTA({VIDEOS_SHEET}!B:B)-1"),
-        ("keep_pending", f'=COUNTIF({VIDEOS_SHEET}!K:K,"{KEEP_PENDING}")'),
-        ("keep_yes", f'=COUNTIF({VIDEOS_SHEET}!K:K,"{KEEP_YES}")'),
-        ("keep_no", f'=COUNTIF({VIDEOS_SHEET}!K:K,"{KEEP_NO}")'),
-        ("status_pending", f'=COUNTIF({VIDEOS_SHEET}!L:L,"{STATUS_PENDING}")'),
-        ("status_downloaded", f'=COUNTIF({VIDEOS_SHEET}!L:L,"{STATUS_DOWNLOADED}")'),
-        ("status_failed", f'=COUNTIF({VIDEOS_SHEET}!L:L,"{STATUS_FAILED}")'),
-        ("status_skipped", f'=COUNTIF({VIDEOS_SHEET}!L:L,"{STATUS_SKIPPED}")'),
+        (
+            "keep_pending",
+            f'=COUNTIF({VIDEOS_SHEET}!{keep_column}:{keep_column},"{KEEP_PENDING}")',
+        ),
+        (
+            "keep_yes",
+            f'=COUNTIF({VIDEOS_SHEET}!{keep_column}:{keep_column},"{KEEP_YES}")',
+        ),
+        (
+            "keep_no",
+            f'=COUNTIF({VIDEOS_SHEET}!{keep_column}:{keep_column},"{KEEP_NO}")',
+        ),
+        (
+            "status_pending",
+            f'=COUNTIF({VIDEOS_SHEET}!{status_column}:{status_column},"{STATUS_PENDING}")',
+        ),
+        (
+            "status_downloaded",
+            f'=COUNTIF({VIDEOS_SHEET}!{status_column}:{status_column},"{STATUS_DOWNLOADED}")',
+        ),
+        (
+            "status_failed",
+            f'=COUNTIF({VIDEOS_SHEET}!{status_column}:{status_column},"{STATUS_FAILED}")',
+        ),
+        (
+            "status_skipped",
+            f'=COUNTIF({VIDEOS_SHEET}!{status_column}:{status_column},"{STATUS_SKIPPED}")',
+        ),
         ("searches_total", f"=COUNTA({SEARCHES_SHEET}!B:B)-1"),
         ("searches_done", f'=COUNTIF({SEARCHES_SHEET}!E:E,"done")'),
         ("searches_partial", f'=COUNTIF({SEARCHES_SHEET}!E:E,"partial")'),
@@ -373,3 +443,41 @@ def _maybe_int(value: str) -> int | str:
     if value.isdigit():
         return int(value)
     return value
+
+
+def _set_cover_image(sheet: Worksheet, row_index: int, cover_path: str) -> None:
+    """Embed a local cover thumbnail in the cover column."""
+    cleaned = cover_path.strip()
+    if not cleaned:
+        return
+    path = Path(cleaned).expanduser()
+    if not path.is_file():
+        return
+    try:
+        image = ExcelImage(str(path))
+    except OSError:
+        return
+    image.width = _COVER_IMAGE_WIDTH
+    image.height = _COVER_IMAGE_HEIGHT
+    cell = f"{get_column_letter(VIDEO_FIELDS.index('cover') + 1)}{row_index}"
+    sheet.add_image(image, cell)
+
+
+def _set_url_hyperlink(sheet: Worksheet, row_index: int, url: str) -> None:
+    """Turn the url cell into a clickable video link."""
+    cleaned = url.strip()
+    if not cleaned:
+        return
+    cell = sheet.cell(row_index, VIDEO_FIELDS.index("url") + 1)
+    cell.hyperlink = cleaned
+    cell.style = "Hyperlink"
+
+
+def _set_path_hyperlink(sheet: Worksheet, row_index: int, path_text: str) -> None:
+    """Turn a downloaded local path into a clickable file link."""
+    cleaned = path_text.strip()
+    if not cleaned:
+        return
+    cell = sheet.cell(row_index, VIDEO_FIELDS.index("path") + 1)
+    cell.hyperlink = Path(cleaned).expanduser().resolve().as_uri()
+    cell.style = "Hyperlink"

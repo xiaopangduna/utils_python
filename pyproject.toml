@@ -12,6 +12,7 @@ dependencies = [
     "numpy>=2.2",
     "opencv-python>=4.13.0.92,<5",
     "openpyxl>=3.1.5",
+    "pillow>=13.0.0",
     "pypinyin>=0.55.0",
     "PyX>=0.16",
     "qrcode>=8.0",
