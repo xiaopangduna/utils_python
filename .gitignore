@@ -1,6 +1,8 @@
 notebooks/calibration_data/honour_x10
 tmp/
 output/
+downloads/
+cookies.txt
 *.bin
 
 # Byte-compiled / optimized / DLL files

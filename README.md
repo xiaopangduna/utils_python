@@ -10,6 +10,7 @@
 - **消息保存**：支持多种消息类型的保存，如图像消息保存为图片，其他消息保存为 JSON 文件。
 - **相机校准**：支持针孔相机与棋盘格的相机内参标定。
 - **视频处理**：支持视频帧提取、图像合并为视频。
+- **视频下载**：支持从 B 站下载视频，后续可扩展其他平台。
 - **文件处理**：支持批量文件重命名和复制。
 
 ---
@@ -114,6 +115,17 @@ lovely_utils video extract-frames \
   --freq 5
 ```
 
+#### 下载 B 站视频
+
+需要本机已安装 `ffmpeg`。`--url` 可重复。`--quality` 可选 `best`、`1080p`、`720p`、`480p`。登录后的清晰度可通过 `--cookies` 传入 Netscape 格式 cookies 文件，或设置环境变量 `LOVELY_UTILS_BILIBILI_COOKIES`。
+
+```bash
+lovely_utils download video \
+  --url "https://www.bilibili.com/video/BV1v841147Cb" \
+  --save-dir ./downloads \
+  --quality best
+```
+
 ---
 
 ### Python 脚本调用
@@ -138,6 +150,10 @@ utils_python/
 │       ├── video/
 │       │   ├── video_processor.py # 视频处理工具
 │       │   └── cli.py             # 视频命令行
+│       ├── download/
+│       │   ├── dispatcher.py      # 按 URL 选择平台
+│       │   ├── cli.py             # 下载命令行
+│       │   └── bilibili/          # B 站下载
 │       └── file_processor.py      # 文件处理工具
 ├── test/
 │   └── ros/

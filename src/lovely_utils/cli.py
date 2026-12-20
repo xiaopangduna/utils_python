@@ -9,6 +9,7 @@ _COMMAND_GROUPS = (
     ("lovely_utils.ros.rosbag_reader_cli", "rosbag", True),
     ("lovely_utils.camera.cli", "camera", True),
     ("lovely_utils.video.cli", "video", False),
+    ("lovely_utils.download.cli", "download", False),
 )
 
 for module_name, command_name, optional in _COMMAND_GROUPS:
