@@ -13,6 +13,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.workbook.workbook import Workbook as WorkbookType
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.worksheet import Worksheet
+from PIL import Image as PillowImage
 
 from .catalog import (
     KEEP_NO,
@@ -20,6 +21,7 @@ from .catalog import (
     KEEP_YES,
     RELEVANCE_VALUES,
     SEARCH_FIELDS,
+    SEARCH_SPLIT,
     SEARCH_TRUNCATED,
     STATUS_DOWNLOADED,
     STATUS_FAILED,
@@ -45,6 +47,7 @@ _YES_FILL = PatternFill("solid", fgColor="C6EFCE")
 _COVER_ROW_HEIGHT = 62
 _COVER_IMAGE_WIDTH = 96
 _COVER_IMAGE_HEIGHT = 54
+_COVER_THUMB_QUALITY = 70
 
 
 def load_catalog(path: Path) -> tuple[list[VideoRow], list[SearchRow]]:
@@ -71,17 +74,14 @@ def save_catalog(path: Path, videos: list[VideoRow], searches: list[SearchRow]) 
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    if path.exists():
-        workbook = load_workbook(path)
-    else:
-        workbook = Workbook()
-        default = workbook.active
-        if default is not None:
-            workbook.remove(default)
+    workbook = Workbook()
+    default = workbook.active
+    if default is not None:
+        workbook.remove(default)
 
-    videos_sheet = _replace_sheet(workbook, VIDEOS_SHEET)
-    searches_sheet = _replace_sheet(workbook, SEARCHES_SHEET)
-    stats_sheet = _replace_sheet(workbook, STATS_SHEET)
+    videos_sheet = workbook.create_sheet(VIDEOS_SHEET)
+    searches_sheet = workbook.create_sheet(SEARCHES_SHEET)
+    stats_sheet = workbook.create_sheet(STATS_SHEET)
 
     _write_videos(videos_sheet, videos)
     _write_searches(searches_sheet, searches)
@@ -90,12 +90,6 @@ def save_catalog(path: Path, videos: list[VideoRow], searches: list[SearchRow]) 
     workbook.save(path)
     workbook.close()
     return path
-
-
-def _replace_sheet(workbook: WorkbookType, name: str) -> Worksheet:
-    if name in workbook.sheetnames:
-        del workbook[name]
-    return workbook.create_sheet(name)
 
 
 def _order_sheets(workbook: WorkbookType) -> None:
@@ -109,11 +103,7 @@ def _read_videos(workbook: WorkbookType) -> list[VideoRow]:
         if SEARCHES_SHEET in workbook.sheetnames:
             return []
         raise ValueError("Catalog is missing the videos sheet")
-    rows = _read_table(
-        workbook[VIDEOS_SHEET],
-        VIDEO_FIELDS,
-        optional_fields=("relevance", "cover", "cover_url"),
-    )
+    rows = _read_table(workbook[VIDEOS_SHEET], VIDEO_FIELDS)
     videos: list[VideoRow] = []
     for raw in rows:
         video_id = raw["video_id"]
@@ -346,6 +336,13 @@ def _write_searches(sheet: Worksheet, searches: list[SearchRow]) -> None:
         f"{status_column}2:{status_column}{last_row}",
         FormulaRule(formula=[f'{status_column}2="failed"'], fill=_FAILED_FILL),
     )
+    sheet.conditional_formatting.add(
+        f"{status_column}2:{status_column}{last_row}",
+        FormulaRule(
+            formula=[f'{status_column}2="{SEARCH_SPLIT}"'],
+            fill=_TRUNCATED_FILL,
+        ),
+    )
     _set_widths(
         sheet,
         {
@@ -404,6 +401,7 @@ def _write_stats(sheet: Worksheet) -> None:
         ("searches_partial", f'=COUNTIF({SEARCHES_SHEET}!E:E,"partial")'),
         ("searches_truncated", f'=COUNTIF({SEARCHES_SHEET}!E:E,"truncated")'),
         ("searches_failed", f'=COUNTIF({SEARCHES_SHEET}!E:E,"failed")'),
+        ("searches_split", f'=COUNTIF({SEARCHES_SHEET}!E:E,"{SEARCH_SPLIT}")'),
     ]
     for index, (metric, formula) in enumerate(rows, start=2):
         sheet.cell(index, 1, metric)
@@ -453,14 +451,38 @@ def _set_cover_image(sheet: Worksheet, row_index: int, cover_path: str) -> None:
     path = Path(cleaned).expanduser()
     if not path.is_file():
         return
+    thumb = _cover_thumbnail(path)
+    if thumb is None:
+        return
     try:
-        image = ExcelImage(str(path))
+        image = ExcelImage(str(thumb))
     except OSError:
         return
     image.width = _COVER_IMAGE_WIDTH
     image.height = _COVER_IMAGE_HEIGHT
     cell = f"{get_column_letter(VIDEO_FIELDS.index('cover') + 1)}{row_index}"
     sheet.add_image(image, cell)
+
+
+def _cover_thumbnail(path: Path) -> Path | None:
+    """Return a small JPEG thumbnail for embedding, creating it when needed."""
+    thumb_dir = path.parent / "thumbs"
+    thumb_path = thumb_dir / f"{path.stem}.jpg"
+    try:
+        if (
+            thumb_path.is_file()
+            and thumb_path.stat().st_mtime >= path.stat().st_mtime
+            and thumb_path.stat().st_size > 0
+        ):
+            return thumb_path
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        with PillowImage.open(path) as image:
+            rgb = image.convert("RGB")
+            rgb.thumbnail((_COVER_IMAGE_WIDTH, _COVER_IMAGE_HEIGHT))
+            rgb.save(thumb_path, format="JPEG", quality=_COVER_THUMB_QUALITY)
+        return thumb_path
+    except OSError:
+        return None
 
 
 def _set_url_hyperlink(sheet: Worksheet, row_index: int, url: str) -> None:

@@ -206,7 +206,7 @@ def collect(
     date_from: str = typer.Option(
         ...,
         "--from",
-        help="Start date, YYYY-MM-DD. The range is searched one day at a time.",
+        help="Start date, YYYY-MM-DD. The range is searched by month, then split if needed.",
     ),
     date_to: str = typer.Option(
         ...,
@@ -233,7 +233,7 @@ def collect(
     search_delay: float = typer.Option(
         SEARCH_DELAY_SECONDS,
         "--search-delay",
-        help="Seconds to wait between daily searches.",
+        help="Seconds to wait between search windows.",
     ),
     cover_delay: float = typer.Option(
         COVER_DELAY_SECONDS,
@@ -241,7 +241,7 @@ def collect(
         help="Seconds to wait between cover downloads.",
     ),
 ):
-    """Search videos by keyword and day, then write the series workbook."""
+    """Search videos by keyword and date window, then write the series workbook."""
     if platform != "bilibili":
         typer.secho(
             f"collect currently supports bilibili, got {platform}",
@@ -274,8 +274,8 @@ def collect(
     typer.echo(
         "collect done: "
         f"searched {result.searched}, skipped {result.skipped}, "
-        f"new {result.new_videos}, truncated {result.truncated}, "
-        f"failed {result.failed}"
+        f"new {result.new_videos}, split {result.split}, "
+        f"truncated {result.truncated}, failed {result.failed}"
     )
     typer.echo(f"wrote {result.task_path}")
     typer.echo(

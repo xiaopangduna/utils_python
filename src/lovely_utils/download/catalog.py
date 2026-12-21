@@ -64,6 +64,7 @@ SEARCH_DONE = "done"
 SEARCH_PARTIAL = "partial"
 SEARCH_TRUNCATED = "truncated"
 SEARCH_FAILED = "failed"
+SEARCH_SPLIT = "split"
 SEARCH_SKIP_STATUSES = frozenset({SEARCH_DONE, SEARCH_TRUNCATED})
 
 SUPPORTED_COLLECT_PLATFORMS = frozenset({"bilibili"})
@@ -104,7 +105,7 @@ class VideoRow:
 
 @dataclass
 class SearchRow:
-    """One finished or attempted daily search."""
+    """One finished or attempted search window."""
 
     platform: str
     keyword: str
@@ -140,20 +141,24 @@ class SearchHit:
 
 
 @dataclass
-class SearchDayResult:
-    """Hits collected for one keyword on one calendar day."""
+class SearchRangeResult:
+    """Hits collected for one keyword in one date window."""
 
     hits: list[SearchHit] = field(default_factory=list)
     truncated: bool = False
+    overflow: bool = False
+    num_results: int = 0
 
 
-class DaySearcher(Protocol):
-    """Search one platform for one keyword on one day."""
+class RangeSearcher(Protocol):
+    """Search one platform for one keyword in one date window."""
 
     platform: str
 
-    def search_day(self, keyword: str, day: date) -> SearchDayResult:
-        """Return videos published on ``day`` for ``keyword``."""
+    def search_range(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> SearchRangeResult:
+        """Return videos published from ``date_from`` through ``date_to``."""
 
 
 def now_text(moment: datetime | None = None) -> str:
@@ -194,9 +199,112 @@ def iter_days(date_from: date, date_to: date) -> list[date]:
 
 def day_bounds(day: date) -> tuple[int, int]:
     """Return Unix start and end timestamps for ``day`` in Shanghai time."""
-    start = datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=CATALOG_TZ)
-    end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=CATALOG_TZ)
+    return range_bounds(day, day)
+
+
+def range_bounds(date_from: date, date_to: date) -> tuple[int, int]:
+    """Return Unix start and end timestamps for an inclusive date window."""
+    start = datetime(
+        date_from.year, date_from.month, date_from.day, 0, 0, 0, tzinfo=CATALOG_TZ
+    )
+    end = datetime(
+        date_to.year, date_to.month, date_to.day, 23, 59, 59, tzinfo=CATALOG_TZ
+    )
     return int(start.timestamp()), int(end.timestamp())
+
+
+def month_end(day: date) -> date:
+    """Return the last calendar day of ``day``'s month."""
+    if day.month == 12:
+        return date(day.year, 12, 31)
+    return date(day.year, day.month + 1, 1) - timedelta(days=1)
+
+
+def iter_month_windows(date_from: date, date_to: date) -> list[tuple[date, date]]:
+    """Split an inclusive date range into calendar-month windows.
+
+    Raises:
+        ValueError: ``date_from`` is after ``date_to``.
+    """
+    if date_from > date_to:
+        raise ValueError(f"Start date {date_from} is after end date {date_to}")
+    windows: list[tuple[date, date]] = []
+    current = date_from
+    while current <= date_to:
+        window_end = min(month_end(current), date_to)
+        windows.append((current, window_end))
+        current = window_end + timedelta(days=1)
+    return windows
+
+
+def split_range(
+    date_from: date, date_to: date
+) -> tuple[tuple[date, date], tuple[date, date]]:
+    """Split a multi-day window into two contiguous halves.
+
+    Raises:
+        ValueError: The window is a single day or inverted.
+    """
+    if date_from >= date_to:
+        raise ValueError(f"Cannot split a single-day window: {date_from}")
+    span = (date_to - date_from).days + 1
+    left_end = date_from + timedelta(days=span // 2 - 1)
+    return (date_from, left_end), (left_end + timedelta(days=1), date_to)
+
+
+def collapse_daily_searches(searches: list[SearchRow]) -> list[SearchRow]:
+    """Merge contiguous completed daily rows into calendar-month windows."""
+    grouped: dict[tuple[str, str], list[SearchRow]] = {}
+    for row in searches:
+        grouped.setdefault((row.platform, row.keyword), []).append(row)
+
+    collapsed: list[SearchRow] = []
+    for rows in grouped.values():
+        rows = sorted(rows, key=lambda item: item.date_from)
+        current: list[SearchRow] = []
+        for row in rows:
+            if (
+                row.status == SEARCH_DONE
+                and row.date_from == row.date_to
+                and (
+                    not current
+                    or (
+                        parse_iso_date(row.date_from)
+                        == parse_iso_date(current[-1].date_to) + timedelta(days=1)
+                        and row.date_from[:7] == current[0].date_from[:7]
+                    )
+                )
+            ):
+                current.append(row)
+                continue
+            if current:
+                collapsed.append(_merge_search_window(current))
+                current = []
+            if row.status == SEARCH_DONE and row.date_from == row.date_to:
+                current = [row]
+            else:
+                collapsed.append(row)
+        if current:
+            collapsed.append(_merge_search_window(current))
+    return collapsed
+
+
+def _merge_search_window(rows: list[SearchRow]) -> SearchRow:
+    first = rows[0]
+    last = rows[-1]
+    hit_count = sum(int(row.hit_count or 0) for row in rows)
+    new_count = sum(int(row.new_count or 0) for row in rows)
+    return SearchRow(
+        platform=first.platform,
+        keyword=first.keyword,
+        date_from=first.date_from,
+        date_to=last.date_to,
+        status=SEARCH_DONE,
+        hit_count=str(hit_count),
+        new_count=str(new_count),
+        started_at=first.started_at,
+        finished_at=last.finished_at,
+    )
 
 
 def format_pubdate(timestamp: int) -> str:

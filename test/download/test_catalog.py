@@ -14,11 +14,14 @@ from lovely_utils.download.catalog import (
     SEARCH_TRUNCATED,
     STATUS_DOWNLOADED,
     STATUS_SKIPPED,
-    SearchDayResult,
     SearchHit,
+    SearchRangeResult,
+    collapse_daily_searches,
     day_bounds,
+    iter_month_windows,
     merge_keywords,
     parse_iso_date,
+    split_range,
 )
 from lovely_utils.download.collect import collect_videos
 from lovely_utils.download.models import DownloadResult
@@ -54,14 +57,24 @@ COLLECT_TEST_KWARGS = {
 class FakeSearcher:
     platform = "bilibili"
 
-    def __init__(self, mapping: dict[tuple[str, str], SearchDayResult]):
+    def __init__(
+        self,
+        mapping: dict[tuple[str, ...], SearchRangeResult],
+    ):
         self.mapping = mapping
-        self.calls: list[tuple[str, str]] = []
+        self.calls: list[tuple[str, str, str]] = []
 
-    def search_day(self, keyword: str, day: date) -> SearchDayResult:
-        key = (keyword, day.isoformat())
+    def search_range(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> SearchRangeResult:
+        key = (keyword, date_from.isoformat(), date_to.isoformat())
         self.calls.append(key)
-        return self.mapping[key]
+        if key in self.mapping:
+            return self.mapping[key]
+        day_key = (keyword, date_from.isoformat())
+        if date_from == date_to and day_key in self.mapping:
+            return self.mapping[day_key]
+        raise KeyError(key)
 
 
 def test_merge_keywords_keeps_first_copy():
@@ -166,74 +179,65 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
     workbook.close()
 
 
-def test_load_catalog_accepts_workbook_without_relevance(tmp_path: Path):
-    from openpyxl import Workbook
+def test_month_windows_and_split_range():
+    windows = iter_month_windows(date(2026, 1, 15), date(2026, 3, 2))
+    assert windows == [
+        (date(2026, 1, 15), date(2026, 1, 31)),
+        (date(2026, 2, 1), date(2026, 2, 28)),
+        (date(2026, 3, 1), date(2026, 3, 2)),
+    ]
+    left, right = split_range(date(2026, 5, 1), date(2026, 5, 31))
+    assert left == (date(2026, 5, 1), date(2026, 5, 15))
+    assert right == (date(2026, 5, 16), date(2026, 5, 31))
 
-    task = tmp_path / "旧表.xlsx"
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "videos"
-    sheet.append(
-        [
-            "platform",
-            "video_id",
-            "url",
-            "title",
-            "author",
-            "tags",
-            "keywords",
-            "pubdate",
-            "duration",
-            "play",
-            "keep",
-            "status",
-            "path",
-            "error",
-            "first_seen_at",
-            "downloaded_at",
-            "note",
-        ]
-    )
-    sheet.append(
-        [
-            "bilibili",
-            "BV1old",
-            "https://www.bilibili.com/video/BV1old",
-            "old clip",
-            "up",
-            "婴儿",
-            "婴儿",
-            "2026-10-15 12:00:00",
-            "1:00",
-            "8",
-            "yes",
-            "pending",
-            "",
-            "",
-            "",
-            "",
-            "legacy",
-        ]
-    )
-    workbook.save(task)
-    workbook.close()
 
-    videos, searches = load_catalog(task)
-    assert searches == []
-    assert videos[0].video_id == "BV1old"
-    assert videos[0].relevance == ""
-    assert videos[0].keep == KEEP_YES
-    assert videos[0].note == "legacy"
+def test_collapse_daily_searches_merges_month_windows():
+    from lovely_utils.download.catalog import SearchRow
+
+    searches = [
+        SearchRow(
+            platform="bilibili",
+            keyword="婴儿",
+            date_from="2026-01-30",
+            date_to="2026-01-30",
+            status=SEARCH_DONE,
+            hit_count="2",
+            new_count="2",
+        ),
+        SearchRow(
+            platform="bilibili",
+            keyword="婴儿",
+            date_from="2026-01-31",
+            date_to="2026-01-31",
+            status=SEARCH_DONE,
+            hit_count="3",
+            new_count="1",
+        ),
+        SearchRow(
+            platform="bilibili",
+            keyword="婴儿",
+            date_from="2026-02-01",
+            date_to="2026-02-01",
+            status=SEARCH_DONE,
+            hit_count="4",
+            new_count="4",
+        ),
+    ]
+    collapsed = collapse_daily_searches(searches)
+    assert [(row.date_from, row.date_to, row.hit_count) for row in collapsed] == [
+        ("2026-01-30", "2026-01-31", "5"),
+        ("2026-02-01", "2026-02-01", "4"),
+    ]
 
 
 def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
     task = tmp_path / "婴儿.xlsx"
     searcher = FakeSearcher(
         {
-            ("婴儿", "2026-10-15"): SearchDayResult(
+            ("婴儿", "2026-10-15"): SearchRangeResult(
                 hits=[_hit("BV1aa"), _hit("BV1bb")]
             ),
-            ("宝宝", "2026-10-15"): SearchDayResult(hits=[_hit("BV1aa", "same")]),
+            ("宝宝", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa", "same")]),
         }
     )
     result = collect_videos(
@@ -258,7 +262,7 @@ def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
 def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
     task = tmp_path / "婴儿.xlsx"
     first = FakeSearcher(
-        {("婴儿", "2026-10-15"): SearchDayResult(hits=[_hit("BV1aa")])}
+        {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
     collect_videos(
         task,
@@ -276,7 +280,7 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
     save_catalog(task, videos, searches)
 
     second = FakeSearcher(
-        {("婴儿", "2026-10-15"): SearchDayResult(hits=[_hit("BV1zz")])}
+        {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1zz")])}
     )
     result = collect_videos(
         task,
@@ -299,7 +303,7 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
 def test_collect_marks_today_partial_and_retries(tmp_path: Path):
     task = tmp_path / "婴儿.xlsx"
     first = FakeSearcher(
-        {("婴儿", "2026-10-16"): SearchDayResult(hits=[_hit("BV1aa")])}
+        {("婴儿", "2026-10-16"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
     collect_videos(
         task,
@@ -314,7 +318,7 @@ def test_collect_marks_today_partial_and_retries(tmp_path: Path):
     assert searches[0].status == SEARCH_PARTIAL
 
     second = FakeSearcher(
-        {("婴儿", "2026-10-16"): SearchDayResult(hits=[_hit("BV1aa"), _hit("BV1bb")])}
+        {("婴儿", "2026-10-16"): SearchRangeResult(hits=[_hit("BV1aa"), _hit("BV1bb")])}
     )
     result = collect_videos(
         task,
@@ -336,7 +340,7 @@ def test_collect_marks_truncated_day(tmp_path: Path):
     task = tmp_path / "婴儿.xlsx"
     searcher = FakeSearcher(
         {
-            ("婴儿", "2026-10-15"): SearchDayResult(
+            ("婴儿", "2026-10-15"): SearchRangeResult(
                 hits=[_hit("BV1aa")],
                 truncated=True,
             )
@@ -354,6 +358,72 @@ def test_collect_marks_truncated_day(tmp_path: Path):
     _, searches = load_catalog(task)
     assert result.truncated == 1
     assert searches[0].status == SEARCH_TRUNCATED
+
+
+def test_collect_searches_one_month_window(tmp_path: Path):
+    task = tmp_path / "婴儿.xlsx"
+    searcher = FakeSearcher(
+        {
+            ("婴儿", "2026-10-01", "2026-10-31"): SearchRangeResult(
+                hits=[_hit("BV1aa"), _hit("BV1bb")],
+                num_results=2,
+            )
+        }
+    )
+    result = collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 1),
+        date(2026, 10, 31),
+        searcher,
+        today=date(2026, 11, 1),
+        **COLLECT_TEST_KWARGS,
+    )
+    _, searches = load_catalog(task)
+    assert result.searched == 1
+    assert searcher.calls == [("婴儿", "2026-10-01", "2026-10-31")]
+    assert searches[0].date_from == "2026-10-01"
+    assert searches[0].date_to == "2026-10-31"
+    assert searches[0].status == SEARCH_DONE
+
+
+def test_collect_splits_overflow_window(tmp_path: Path):
+    from lovely_utils.download.catalog import SEARCH_SPLIT
+
+    task = tmp_path / "婴儿.xlsx"
+    searcher = FakeSearcher(
+        {
+            ("婴儿", "2026-10-01", "2026-10-31"): SearchRangeResult(
+                overflow=True,
+                num_results=1200,
+            ),
+            ("婴儿", "2026-10-01", "2026-10-15"): SearchRangeResult(
+                hits=[_hit("BV1aa")],
+                num_results=1,
+            ),
+            ("婴儿", "2026-10-16", "2026-10-31"): SearchRangeResult(
+                hits=[_hit("BV1bb")],
+                num_results=1,
+            ),
+        }
+    )
+    result = collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 1),
+        date(2026, 10, 31),
+        searcher,
+        today=date(2026, 11, 1),
+        **COLLECT_TEST_KWARGS,
+    )
+    videos, searches = load_catalog(task)
+    assert result.split == 1
+    assert result.new_videos == 2
+    assert len(videos) == 2
+    statuses = {(row.date_from, row.date_to): row.status for row in searches}
+    assert statuses[("2026-10-01", "2026-10-31")] == SEARCH_SPLIT
+    assert statuses[("2026-10-01", "2026-10-15")] == SEARCH_DONE
+    assert statuses[("2026-10-16", "2026-10-31")] == SEARCH_DONE
 
 
 def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
@@ -458,8 +528,10 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             self.on_status = on_status
             self.sleeper = sleeper
 
-        def search_day(self, keyword: str, day: date) -> SearchDayResult:
-            return SearchDayResult(hits=[_hit("BV1aa")])
+        def search_range(
+            self, keyword: str, date_from: date, date_to: date
+        ) -> SearchRangeResult:
+            return SearchRangeResult(hits=[_hit("BV1aa")])
 
     monkeypatch.setattr(
         "lovely_utils.download.cli.BilibiliSearcher",
@@ -562,7 +634,7 @@ def test_collect_downloads_cover_and_embeds_image(
         return cover_url, str(path)
 
     searcher = FakeSearcher(
-        {("婴儿", "2026-10-15"): SearchDayResult(hits=[_hit("BV1aa")])}
+        {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
     monkeypatch.setattr(
         "lovely_utils.download.collect.ensure_cover_file",

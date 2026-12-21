@@ -1,4 +1,4 @@
-"""Search Bilibili videos by keyword and publish day."""
+"""Search Bilibili videos by keyword and publish window."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from ..catalog import (
     SEARCH_PAGE_CAP,
     SEARCH_RESULT_CAP,
-    SearchDayResult,
     SearchHit,
-    day_bounds,
+    SearchRangeResult,
     format_pubdate,
+    range_bounds,
 )
 from ..covers import normalize_cover_url
 from ..pace import (
@@ -78,7 +78,7 @@ def parse_search_hit(item: dict, begin: int, end: int) -> SearchHit | None:
 
 
 class BilibiliSearcher:
-    """Search Bilibili one keyword and one calendar day at a time."""
+    """Search Bilibili one keyword and one date window at a time."""
 
     platform = "bilibili"
 
@@ -95,37 +95,46 @@ class BilibiliSearcher:
         self.sleeper = sleeper
         self._opener = None
 
-    def search_day(self, keyword: str, day: date) -> SearchDayResult:
-        """Return Bilibili videos published on ``day`` for ``keyword``.
+    def search_range(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> SearchRangeResult:
+        """Return Bilibili videos published in ``date_from``..``date_to``.
 
-        Retryable blocks wait and retry the current page. The search does not
-        give up on HTTP 412 or temporary network errors.
+        The first page is used to detect the 1000-result cap. Multi-day windows
+        that overflow are returned without further paging so the caller can
+        split the range. Retryable blocks wait and retry the current page.
 
         Raises:
             RuntimeError: The search request failed with a non-retryable error.
             FileNotFoundError: A cookies path was given but the file is missing.
+            ValueError: The keyword is empty or the date range is inverted.
         """
         cleaned = keyword.strip()
         if not cleaned:
             raise ValueError("Search keyword is empty")
-        begin, end = day_bounds(day)
+        if date_from > date_to:
+            raise ValueError(f"Start date {date_from} is after end date {date_to}")
+        begin, end = range_bounds(date_from, date_to)
         self._ensure_opener()
+        first = self._search_page(cleaned, begin, end, 1)
+        data = first.get("data") or {}
+        num_results = int(data.get("numResults") or 0)
+        num_pages = int(data.get("numPages") or 1)
+        overflow = num_results >= SEARCH_RESULT_CAP or num_pages >= SEARCH_PAGE_CAP
+        if overflow and date_from != date_to:
+            return SearchRangeResult(
+                hits=[],
+                truncated=False,
+                overflow=True,
+                num_results=num_results,
+            )
+
         hits: list[SearchHit] = []
         seen: set[str] = set()
-        truncated = False
         page = 1
-        num_pages = 1
-
+        payload = first
         while page <= num_pages and page <= SEARCH_PAGE_CAP:
-            payload = self._search_page(cleaned, begin, end, page)
-            data = payload.get("data") or {}
-            if page == 1:
-                num_results = int(data.get("numResults") or 0)
-                num_pages = int(data.get("numPages") or 1)
-                truncated = (
-                    num_results >= SEARCH_RESULT_CAP or num_pages >= SEARCH_PAGE_CAP
-                )
-            results = data.get("result") or []
+            results = (payload.get("data") or {}).get("result") or []
             if not results:
                 break
             for item in results:
@@ -140,8 +149,14 @@ class BilibiliSearcher:
                 break
             page += 1
             sleep_seconds(self.page_delay, self.sleeper)
+            payload = self._search_page(cleaned, begin, end, page)
 
-        return SearchDayResult(hits=hits, truncated=truncated)
+        return SearchRangeResult(
+            hits=hits,
+            truncated=overflow,
+            overflow=overflow,
+            num_results=num_results,
+        )
 
     def _ensure_opener(self):
         if self._opener is not None:
