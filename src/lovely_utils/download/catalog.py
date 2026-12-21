@@ -43,6 +43,7 @@ SEARCH_FIELDS = (
     "finished_at",
     "error",
 )
+SEARCH_ORDER_TOTALRANK = "totalrank"
 
 KEEP_PENDING = "pending"
 KEEP_YES = "yes"
@@ -66,6 +67,7 @@ SEARCH_TRUNCATED = "truncated"
 SEARCH_FAILED = "failed"
 SEARCH_SPLIT = "split"
 SEARCH_SKIP_STATUSES = frozenset({SEARCH_DONE, SEARCH_TRUNCATED})
+SEARCH_COVER_STATUSES = frozenset({SEARCH_DONE, SEARCH_TRUNCATED, SEARCH_PARTIAL})
 
 SUPPORTED_COLLECT_PLATFORMS = frozenset({"bilibili"})
 SEARCH_RESULT_CAP = 1000
@@ -155,6 +157,11 @@ class RangeSearcher(Protocol):
 
     platform: str
 
+    def probe_range(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> SearchRangeResult:
+        """Return the current result count for one keyword and date window."""
+
     def search_range(
         self, keyword: str, date_from: date, date_to: date
     ) -> SearchRangeResult:
@@ -218,6 +225,65 @@ def month_end(day: date) -> date:
     if day.month == 12:
         return date(day.year, 12, 31)
     return date(day.year, day.month + 1, 1) - timedelta(days=1)
+
+
+def window_dates(date_from: str, date_to: str) -> tuple[date, date]:
+    """Parse an inclusive search window."""
+    start = parse_iso_date(date_from)
+    end = parse_iso_date(date_to or date_from)
+    return start, end
+
+
+def ranges_overlap(
+    left: tuple[date, date],
+    right: tuple[date, date],
+) -> bool:
+    """Return True when two inclusive date ranges share at least one day."""
+    return left[0] <= right[1] and right[0] <= left[1]
+
+
+def merge_ranges(ranges: list[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Merge overlapping or adjacent inclusive date ranges."""
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        last_start, last_end = merged[-1]
+        if start <= last_end + timedelta(days=1):
+            merged[-1] = (last_start, max(last_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def subtract_ranges(
+    date_from: date,
+    date_to: date,
+    covered: list[tuple[date, date]],
+) -> list[tuple[date, date]]:
+    """Return uncovered inclusive ranges inside ``date_from``..``date_to``.
+
+    Raises:
+        ValueError: ``date_from`` is after ``date_to``.
+    """
+    if date_from > date_to:
+        raise ValueError(f"Start date {date_from} is after end date {date_to}")
+    gaps: list[tuple[date, date]] = []
+    cursor = date_from
+    for cover_from, cover_to in merge_ranges(covered):
+        if cover_to < cursor:
+            continue
+        if cover_from > date_to:
+            break
+        if cover_from > cursor:
+            gaps.append((cursor, min(date_to, cover_from - timedelta(days=1))))
+        cursor = max(cursor, cover_to + timedelta(days=1))
+        if cursor > date_to:
+            break
+    if cursor <= date_to:
+        gaps.append((cursor, date_to))
+    return gaps
 
 
 def iter_month_windows(date_from: date, date_to: date) -> list[tuple[date, date]]:

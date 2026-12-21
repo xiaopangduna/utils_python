@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.request import Request
 
+from .bilibili.browser import api_headers, image_headers
 from .pace import (
     COVER_DELAY_SECONDS,
     Sleeper,
@@ -22,10 +23,6 @@ from .pace import (
 )
 
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
 CoverFetcher = Callable[[str], str]
 
 
@@ -94,7 +91,7 @@ def download_cover(
     body = _request_bytes(
         url,
         label=f"cover {dest.stem}",
-        referer="https://www.bilibili.com",
+        headers=image_headers("https://www.bilibili.com/"),
         on_status=on_status,
         sleeper=sleeper,
     )
@@ -156,7 +153,10 @@ def _request_json(
         body = _request_bytes(
             url,
             label=label,
-            referer="https://www.bilibili.com",
+            headers=api_headers(
+                "https://www.bilibili.com/",
+                origin="https://www.bilibili.com",
+            ),
             on_status=on_status,
             sleeper=sleeper,
         )
@@ -181,17 +181,11 @@ def _request_json(
 def _request_bytes(
     url: str,
     label: str,
-    referer: str,
+    headers: dict[str, str],
     on_status: StatusCallback | None,
     sleeper: Sleeper | None,
 ) -> bytes:
-    request = Request(
-        url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Referer": referer,
-        },
-    )
+    request = Request(url, headers=headers)
     attempt = 0
     recovered = False
     while True:

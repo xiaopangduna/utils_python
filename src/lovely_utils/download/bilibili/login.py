@@ -14,6 +14,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import qrcode
 
+from .browser import api_headers, document_headers
 from .cookies import (
     cookies_look_logged_in,
     default_cookies_path,
@@ -23,13 +24,9 @@ from .cookies import (
 GENERATE_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
+HOME_URL = "https://www.bilibili.com/"
 QR_TTL_SECONDS = 180
 POLL_INTERVAL_SECONDS = 2
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-
 POLL_SUCCESS = 0
 POLL_EXPIRED = 86038
 POLL_SCANNED = 86090
@@ -39,10 +36,20 @@ StatusCallback = Callable[[str], None]
 
 
 def _headers() -> dict[str, str]:
-    return {
-        "User-Agent": _USER_AGENT,
-        "Referer": "https://www.bilibili.com",
-    }
+    return api_headers("https://www.bilibili.com/", origin="https://www.bilibili.com")
+
+
+def _browser_opener(cookie_jar: CookieJar | None = None):
+    """Open a cookie-backed session and visit the homepage first."""
+    jar = cookie_jar if cookie_jar is not None else CookieJar()
+    opener = build_opener(HTTPCookieProcessor(jar))
+    request = Request(HOME_URL, headers=document_headers())
+    try:
+        with opener.open(request, timeout=15) as response:
+            response.read()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+    return opener, jar
 
 
 def _open_json(opener, url: str) -> tuple[dict, CookieJar]:
@@ -62,7 +69,7 @@ def _open_json(opener, url: str) -> tuple[dict, CookieJar]:
 
 def generate_qr_login() -> tuple[str, str]:
     """Return ``(login_url, qrcode_key)`` for a new Bilibili QR login."""
-    opener = build_opener()
+    opener, _ = _browser_opener()
     payload, _ = _open_json(opener, GENERATE_URL)
     if payload.get("code") != 0:
         raise RuntimeError(
@@ -102,8 +109,7 @@ def poll_qr_login(qrcode_key: str) -> tuple[int, str, list[Cookie]]:
         Status code, status message, and cookies received on success.
     """
     query = urllib.parse.urlencode({"qrcode_key": qrcode_key})
-    cookie_jar = CookieJar()
-    opener = build_opener(HTTPCookieProcessor(cookie_jar))
+    opener, cookie_jar = _browser_opener()
     payload, cookie_jar = _open_json(opener, f"{POLL_URL}?{query}")
     data = payload.get("data") or {}
     status = int(
@@ -162,7 +168,7 @@ def cookies_are_valid(cookies_path: Path) -> bool:
         return False
     for cookie in mozilla_jar:
         jar.set_cookie(cookie)
-    opener = build_opener(HTTPCookieProcessor(jar))
+    opener, _ = _browser_opener(jar)
     try:
         payload, _ = _open_json(opener, NAV_URL)
     except RuntimeError:

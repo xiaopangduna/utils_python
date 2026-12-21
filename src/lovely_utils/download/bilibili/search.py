@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from ..catalog import (
+    SEARCH_ORDER_TOTALRANK,
     SEARCH_PAGE_CAP,
     SEARCH_RESULT_CAP,
     SearchHit,
@@ -31,13 +32,13 @@ from ..pace import (
     sleep_seconds,
     wait_for_retry,
 )
+from .browser import api_headers, document_headers
 
 SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
-HOME_URL = "https://www.bilibili.com"
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+HOME_URL = "https://www.bilibili.com/"
+SEARCH_HOME_URL = "https://search.bilibili.com/"
+SEARCH_REFERER = "https://search.bilibili.com/"
+_DOCUMENT_URLS = {HOME_URL, SEARCH_HOME_URL}
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -81,6 +82,7 @@ class BilibiliSearcher:
     """Search Bilibili one keyword and one date window at a time."""
 
     platform = "bilibili"
+    order = SEARCH_ORDER_TOTALRANK
 
     def __init__(
         self,
@@ -95,32 +97,43 @@ class BilibiliSearcher:
         self.sleeper = sleeper
         self._opener = None
 
-    def search_range(
+    def probe_range(
         self, keyword: str, date_from: date, date_to: date
     ) -> SearchRangeResult:
-        """Return Bilibili videos published in ``date_from``..``date_to``.
-
-        The first page is used to detect the 1000-result cap. Multi-day windows
-        that overflow are returned without further paging so the caller can
-        split the range. Retryable blocks wait and retry the current page.
+        """Return the current Bilibili result count for one date window.
 
         Raises:
             RuntimeError: The search request failed with a non-retryable error.
             FileNotFoundError: A cookies path was given but the file is missing.
             ValueError: The keyword is empty or the date range is inverted.
         """
-        cleaned = keyword.strip()
-        if not cleaned:
-            raise ValueError("Search keyword is empty")
-        if date_from > date_to:
-            raise ValueError(f"Start date {date_from} is after end date {date_to}")
+        _, _, num_results, overflow = self._first_page(keyword, date_from, date_to)
+        return SearchRangeResult(
+            hits=[],
+            truncated=overflow and date_from == date_to,
+            overflow=overflow,
+            num_results=num_results,
+        )
+
+    def search_range(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> SearchRangeResult:
+        """Return Bilibili videos published in ``date_from``..``date_to``.
+
+        Search uses Bilibili's default comprehensive ranking. The first page
+        is used to detect the 1000-result cap. Multi-day windows that overflow
+        are returned without further paging so the caller can split the range.
+        Retryable blocks wait and retry the current page.
+
+        Raises:
+            RuntimeError: The search request failed with a non-retryable error.
+            FileNotFoundError: A cookies path was given but the file is missing.
+            ValueError: The keyword is empty or the date range is inverted.
+        """
+        cleaned, first, num_results, overflow = self._first_page(
+            keyword, date_from, date_to
+        )
         begin, end = range_bounds(date_from, date_to)
-        self._ensure_opener()
-        first = self._search_page(cleaned, begin, end, 1)
-        data = first.get("data") or {}
-        num_results = int(data.get("numResults") or 0)
-        num_pages = int(data.get("numPages") or 1)
-        overflow = num_results >= SEARCH_RESULT_CAP or num_pages >= SEARCH_PAGE_CAP
         if overflow and date_from != date_to:
             return SearchRangeResult(
                 hits=[],
@@ -133,6 +146,8 @@ class BilibiliSearcher:
         seen: set[str] = set()
         page = 1
         payload = first
+        data = first.get("data") or {}
+        num_pages = int(data.get("numPages") or 1)
         while page <= num_pages and page <= SEARCH_PAGE_CAP:
             results = (payload.get("data") or {}).get("result") or []
             if not results:
@@ -158,6 +173,23 @@ class BilibiliSearcher:
             num_results=num_results,
         )
 
+    def _first_page(
+        self, keyword: str, date_from: date, date_to: date
+    ) -> tuple[str, dict, int, bool]:
+        cleaned = keyword.strip()
+        if not cleaned:
+            raise ValueError("Search keyword is empty")
+        if date_from > date_to:
+            raise ValueError(f"Start date {date_from} is after end date {date_to}")
+        begin, end = range_bounds(date_from, date_to)
+        self._ensure_opener()
+        first = self._search_page(cleaned, begin, end, 1)
+        data = first.get("data") or {}
+        num_results = int(data.get("numResults") or 0)
+        num_pages = int(data.get("numPages") or 1)
+        overflow = num_results >= SEARCH_RESULT_CAP or num_pages >= SEARCH_PAGE_CAP
+        return cleaned, first, num_results, overflow
+
     def _ensure_opener(self):
         if self._opener is not None:
             return self._opener
@@ -171,6 +203,7 @@ class BilibiliSearcher:
                 jar.set_cookie(cookie)
         opener = build_opener(HTTPCookieProcessor(jar))
         self._request(opener, HOME_URL, label="bilibili home")
+        self._request(opener, SEARCH_HOME_URL, label="bilibili search")
         self._opener = opener
         return opener
 
@@ -178,7 +211,7 @@ class BilibiliSearcher:
         params = {
             "search_type": "video",
             "keyword": keyword,
-            "order": "pubdate",
+            "order": self.order,
             "page": str(page),
             "pubtime_begin_s": str(begin),
             "pubtime_end_s": str(end),
@@ -216,13 +249,13 @@ class BilibiliSearcher:
         return payload
 
     def _request(self, opener, url: str, label: str) -> bytes:
-        request = Request(
-            url,
-            headers={
-                "User-Agent": _USER_AGENT,
-                "Referer": "https://search.bilibili.com",
-            },
-        )
+        if url == HOME_URL:
+            headers = document_headers()
+        elif url == SEARCH_HOME_URL:
+            headers = document_headers(HOME_URL)
+        else:
+            headers = api_headers(SEARCH_REFERER, origin="https://search.bilibili.com")
+        request = Request(url, headers=headers)
         attempt = 0
         recovered = False
         while True:
@@ -242,6 +275,6 @@ class BilibiliSearcher:
             recovered = True
             attempt += 1
             wait_for_retry(attempt, label, self.on_status, self.sleeper)
-            if url != HOME_URL:
+            if url not in _DOCUMENT_URLS:
                 self._opener = None
                 opener = self._ensure_opener()

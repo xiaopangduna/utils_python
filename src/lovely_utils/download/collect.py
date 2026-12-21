@@ -9,21 +9,27 @@ from pathlib import Path
 
 from .catalog import (
     CATALOG_TZ,
+    SEARCH_COVER_STATUSES,
     SEARCH_DONE,
     SEARCH_FAILED,
     SEARCH_PARTIAL,
+    SEARCH_RESULT_CAP,
     SEARCH_SKIP_STATUSES,
     SEARCH_SPLIT,
     SEARCH_TRUNCATED,
     SUPPORTED_COLLECT_PLATFORMS,
     RangeSearcher,
+    SearchRangeResult,
     SearchRow,
     VideoRow,
     iter_month_windows,
     merge_video,
     now_text,
+    ranges_overlap,
     split_range,
+    subtract_ranges,
     video_from_hit,
+    window_dates,
 )
 from .covers import cover_dir_for, ensure_cover_file
 from .pace import (
@@ -86,8 +92,11 @@ def collect_videos(
     """Search each keyword by month window and merge hits into ``task_path``.
 
     Windows that reach the 1000-result cap are split in half until they fit or
-    become a single day. Completed and truncated windows are skipped. The
-    workbook is saved after every window so an interrupted run can resume.
+    become a single day. Existing coverage that intersects the request is
+    probed on the original window; matching counts are skipped, and only
+    uncovered gaps are searched. Search rows for one keyword stay
+    non-overlapping. The workbook is saved after every window so an
+    interrupted run can resume.
 
     Raises:
         ValueError: Keywords are empty, the platform is unsupported, or the
@@ -97,7 +106,6 @@ def collect_videos(
     if searcher.platform not in SUPPORTED_COLLECT_PLATFORMS:
         raise ValueError(f"Collect is not supported for platform: {searcher.platform}")
 
-    windows = iter_month_windows(date_from, date_to)
     videos, searches = load_catalog(task_path)
     state = _CollectState(
         task_path=task_path,
@@ -118,8 +126,7 @@ def collect_videos(
     for keyword_index, keyword in enumerate(cleaned_keywords):
         if keyword_index > 0:
             sleep_seconds(keyword_delay, sleeper)
-        for window_from, window_to in windows:
-            _collect_window(state, keyword, window_from, window_to)
+        _collect_keyword(state, keyword, date_from, date_to)
 
     if download_covers:
         _fill_covers(
@@ -133,6 +140,171 @@ def collect_videos(
     return state.result
 
 
+def _collect_keyword(
+    state: _CollectState,
+    keyword: str,
+    date_from: date,
+    date_to: date,
+) -> None:
+    _resolve_overlapping_coverage(state, keyword)
+    for row in _intersecting_coverage(state, keyword, date_from, date_to):
+        start, end = window_dates(row.date_from, row.date_to)
+        _collect_window(state, keyword, start, end)
+    covered = [
+        window_dates(row.date_from, row.date_to)
+        for row in _coverage_rows(state, keyword)
+    ]
+    for gap_from, gap_to in subtract_ranges(date_from, date_to, covered):
+        for window_from, window_to in iter_month_windows(gap_from, gap_to):
+            _collect_window(state, keyword, window_from, window_to)
+    _drop_redundant_searches(state, keyword)
+
+
+def _coverage_rows(state: _CollectState, keyword: str) -> list[SearchRow]:
+    rows = [
+        row
+        for row in state.searches
+        if row.platform == state.searcher.platform
+        and row.keyword == keyword
+        and row.status in SEARCH_COVER_STATUSES
+    ]
+    return sorted(rows, key=lambda row: (row.date_from, row.date_to))
+
+
+def _intersecting_coverage(
+    state: _CollectState,
+    keyword: str,
+    date_from: date,
+    date_to: date,
+) -> list[SearchRow]:
+    request = (date_from, date_to)
+    return [
+        row
+        for row in _coverage_rows(state, keyword)
+        if ranges_overlap(window_dates(row.date_from, row.date_to), request)
+    ]
+
+
+def _resolve_overlapping_coverage(state: _CollectState, keyword: str) -> None:
+    rows = _coverage_rows(state, keyword)
+    overlapping = [
+        row
+        for row in rows
+        if any(
+            other is not row
+            and ranges_overlap(
+                window_dates(row.date_from, row.date_to),
+                window_dates(other.date_from, other.date_to),
+            )
+            for other in rows
+        )
+    ]
+    if not overlapping:
+        return
+
+    verified: list[SearchRow] = []
+    for row in overlapping:
+        start, end = window_dates(row.date_from, row.date_to)
+        if row.status == SEARCH_PARTIAL or end >= state.current_day:
+            continue
+        if _window_count_matches(state, keyword, start, end, row):
+            verified.append(row)
+
+    verified.sort(
+        key=lambda row: (
+            -(
+                window_dates(row.date_from, row.date_to)[1]
+                - window_dates(row.date_from, row.date_to)[0]
+            ).days,
+            row.date_from,
+        )
+    )
+    selected: list[SearchRow] = []
+    for row in verified:
+        current = window_dates(row.date_from, row.date_to)
+        if any(
+            ranges_overlap(current, window_dates(item.date_from, item.date_to))
+            for item in selected
+        ):
+            continue
+        selected.append(row)
+
+    selected_keys = {row.key for row in selected}
+    for row in overlapping:
+        if row.key in selected_keys:
+            continue
+        start, end = window_dates(row.date_from, row.date_to)
+        keep_partial = (
+            row.status == SEARCH_PARTIAL or end >= state.current_day
+        ) and not any(
+            ranges_overlap(
+                (start, end),
+                window_dates(item.date_from, item.date_to),
+            )
+            for item in selected
+        )
+        if keep_partial:
+            selected.append(row)
+            selected_keys.add(row.key)
+            continue
+        _drop_search(state, row)
+        _emit(
+            state.on_status,
+            f"drop {_window_label(keyword, row.date_from, row.date_to)}: overlapping coverage",
+        )
+    save_catalog(state.task_path, _sorted_videos(state.video_index), state.searches)
+
+
+def _drop_redundant_searches(state: _CollectState, keyword: str) -> None:
+    coverage = _coverage_rows(state, keyword)
+    drop: list[SearchRow] = []
+    for row in state.searches:
+        if row.platform != state.searcher.platform or row.keyword != keyword:
+            continue
+        if row.status in SEARCH_COVER_STATUSES or row.status == SEARCH_SPLIT:
+            continue
+        current = window_dates(row.date_from, row.date_to)
+        if any(
+            ranges_overlap(current, window_dates(item.date_from, item.date_to))
+            for item in coverage
+        ):
+            drop.append(row)
+    if not drop:
+        return
+    for row in drop:
+        _drop_search(state, row)
+    save_catalog(state.task_path, _sorted_videos(state.video_index), state.searches)
+
+
+def _drop_search(state: _CollectState, row: SearchRow) -> None:
+    state.searches[:] = [item for item in state.searches if item.key != row.key]
+    state.search_index.pop(row.key, None)
+
+
+def _window_count_matches(
+    state: _CollectState,
+    keyword: str,
+    date_from: date,
+    date_to: date,
+    existing: SearchRow,
+) -> bool:
+    label = _window_label(keyword, date_from.isoformat(), date_to.isoformat())
+    if state.searched_any:
+        sleep_seconds(state.search_delay, state.sleeper)
+    _emit(state.on_status, f"probe {label}")
+    try:
+        probe = state.searcher.probe_range(keyword, date_from, date_to)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        _emit(state.on_status, f"failed {label}: {exc}")
+        state.searched_any = True
+        return False
+    state.searched_any = True
+    stored = _parse_hit_count(existing.hit_count)
+    live = probe.num_results
+    overflow_window = live >= SEARCH_RESULT_CAP and date_from != date_to
+    return stored is not None and stored == live and not overflow_window
+
+
 def _collect_window(
     state: _CollectState,
     keyword: str,
@@ -144,15 +316,17 @@ def _collect_window(
     label = _window_label(keyword, from_text, to_text)
     key = (state.searcher.platform, keyword, from_text, to_text)
     existing = state.search_index.get(key)
-    if existing is not None and existing.status in SEARCH_SKIP_STATUSES:
-        state.result.skipped += 1
-        _emit(state.on_status, f"skip {label}: already {existing.status}")
-        return
     if existing is not None and existing.status == SEARCH_SPLIT:
         _emit(state.on_status, f"split {label}: resume child windows")
         left, right = split_range(date_from, date_to)
         _collect_window(state, keyword, left[0], left[1])
         _collect_window(state, keyword, right[0], right[1])
+        return
+    if (
+        existing is not None
+        and existing.status in SEARCH_SKIP_STATUSES
+        and _should_skip_after_probe(state, keyword, date_from, date_to, existing)
+    ):
         return
 
     if state.searched_any:
@@ -248,7 +422,7 @@ def _collect_window(
         date_from=from_text,
         date_to=to_text,
         status=status,
-        hit_count=str(len(result.hits)),
+        hit_count=str(_reported_hit_count(result)),
         new_count=str(added),
         started_at=started_at,
         finished_at=now_text(),
@@ -289,6 +463,73 @@ def _fill_covers(
             video.cover_url = cover_url
         if cover_path:
             video.cover = cover_path
+
+
+def _should_skip_after_probe(
+    state: _CollectState,
+    keyword: str,
+    date_from: date,
+    date_to: date,
+    existing: SearchRow,
+) -> bool:
+    from_text = date_from.isoformat()
+    to_text = date_to.isoformat()
+    label = _window_label(keyword, from_text, to_text)
+    if state.searched_any:
+        sleep_seconds(state.search_delay, state.sleeper)
+    _emit(state.on_status, f"probe {label}")
+    try:
+        probe = state.searcher.probe_range(keyword, date_from, date_to)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        state.result.failed += 1
+        row = SearchRow(
+            platform=state.searcher.platform,
+            keyword=keyword,
+            date_from=from_text,
+            date_to=to_text,
+            status=SEARCH_FAILED,
+            hit_count=existing.hit_count,
+            new_count=existing.new_count,
+            started_at=now_text(),
+            finished_at=now_text(),
+            error=str(exc),
+        )
+        _upsert_search(state.searches, state.search_index, row)
+        save_catalog(
+            state.task_path,
+            list(state.video_index.values()),
+            state.searches,
+        )
+        _emit(state.on_status, f"failed {label}: {exc}")
+        state.searched_any = True
+        return True
+
+    state.searched_any = True
+    stored = _parse_hit_count(existing.hit_count)
+    live = probe.num_results
+    overflow_window = live >= SEARCH_RESULT_CAP and date_from != date_to
+    if stored is not None and stored == live and not overflow_window:
+        state.result.skipped += 1
+        _emit(state.on_status, f"skip {label}: count still {live}")
+        return True
+    _emit(
+        state.on_status,
+        f"recount {label}: stored {existing.hit_count or '?'}, live {live}",
+    )
+    return False
+
+
+def _reported_hit_count(result: SearchRangeResult) -> int:
+    if result.num_results:
+        return result.num_results
+    return len(result.hits)
+
+
+def _parse_hit_count(value: str) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 def _clean_keywords(keywords: list[str]) -> list[str]:
