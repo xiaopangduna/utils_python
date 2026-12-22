@@ -7,10 +7,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request
 
 from .bilibili.browser import api_headers, image_headers
+from .catalog import VideoRow
 from .pace import (
     COVER_DELAY_SECONDS,
     Sleeper,
@@ -21,9 +23,21 @@ from .pace import (
     sleep_seconds,
     wait_for_retry,
 )
+from .workbook import load_catalog, save_catalog
 
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
+COVER_SAVE_EVERY = 25
 CoverFetcher = Callable[[str], str]
+
+
+@dataclass
+class CoverFillResult:
+    """Summary of one cover-fill run."""
+
+    task_path: Path
+    filled: int = 0
+    reused: int = 0
+    missing: int = 0
 
 
 def cover_dir_for(task_path: Path) -> Path:
@@ -52,6 +66,67 @@ def existing_cover_path(cover_dir: Path, video_id: str) -> Path | None:
     if path.is_file() and path.stat().st_size > 0:
         return path
     return None
+
+
+def attach_cached_cover(video: VideoRow, cover_dir: Path) -> bool:
+    """Point ``video.cover`` at a local file when one already exists."""
+    if video.cover and Path(video.cover).is_file():
+        return True
+    cached = existing_cover_path(cover_dir, video.video_id)
+    if cached is None:
+        return False
+    video.cover = str(cached)
+    return True
+
+
+def fill_task_covers(
+    task_path: Path,
+    delay: float = COVER_DELAY_SECONDS,
+    fetch_url: CoverFetcher | None = None,
+    on_status: StatusCallback | None = None,
+    sleeper: Sleeper | None = None,
+) -> CoverFillResult:
+    """Fill missing covers for a series workbook and rewrite the table.
+
+    Raises:
+        ValueError: ``task_path`` is missing or is not a catalog workbook.
+    """
+    task_path = task_path.expanduser()
+    if not task_path.is_file():
+        raise ValueError(f"Catalog path is not a file: {task_path}")
+    videos, searches = load_catalog(task_path)
+    cover_dir = cover_dir_for(task_path)
+    result = CoverFillResult(task_path=task_path)
+    pending_save = 0
+    total = len(videos)
+    for index, video in enumerate(videos, start=1):
+        if attach_cached_cover(video, cover_dir):
+            result.reused += 1
+            continue
+        if on_status is not None:
+            on_status(f"cover {index}/{total} {video.video_id}")
+        cover_url, cover_path = ensure_cover_file(
+            video.video_id,
+            cover_dir,
+            cover_url=video.cover_url,
+            delay=delay,
+            fetch_url=fetch_url,
+            on_status=on_status,
+            sleeper=sleeper,
+        )
+        if cover_url:
+            video.cover_url = cover_url
+        if cover_path:
+            video.cover = cover_path
+            result.filled += 1
+            pending_save += 1
+        else:
+            result.missing += 1
+        if pending_save >= COVER_SAVE_EVERY:
+            save_catalog(task_path, videos, searches)
+            pending_save = 0
+    save_catalog(task_path, videos, searches)
+    return result
 
 
 def fetch_cover_url(
@@ -110,7 +185,7 @@ def ensure_cover_file(
 ) -> tuple[str, str]:
     """Return ``(cover_url, cover_path)``, downloading the image when needed.
 
-    Cover failures leave the path empty so the next collect can retry.
+    Cover failures leave the path empty so the next covers run can retry.
     """
     cached = existing_cover_path(cover_dir, video_id)
     url = normalize_cover_url(cover_url)

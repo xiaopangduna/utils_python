@@ -9,6 +9,7 @@ from .bilibili.login import ensure_bilibili_login
 from .bilibili.search import BilibiliSearcher
 from .catalog import parse_iso_date
 from .collect import collect_videos
+from .covers import fill_task_covers
 from .dispatcher import download_video
 from .inputs import collect_download_urls
 from .models import QUALITIES, DownloadResult, Quality
@@ -235,11 +236,6 @@ def collect(
         "--search-delay",
         help="Seconds to wait between search windows.",
     ),
-    cover_delay: float = typer.Option(
-        COVER_DELAY_SECONDS,
-        "--cover-delay",
-        help="Seconds to wait between cover downloads.",
-    ),
 ):
     """Search videos by keyword and date window, then write the series workbook."""
     if platform != "bilibili":
@@ -265,7 +261,6 @@ def collect(
             on_status=lambda message: typer.echo(message),
             search_delay=search_delay,
             keyword_delay=max(KEYWORD_DELAY_SECONDS, search_delay),
-            cover_delay=cover_delay,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
@@ -281,8 +276,42 @@ def collect(
     typer.echo(
         "Review the videos sheet, score relevance from 1 to 5, and set keep to yes or no."
     )
+    typer.echo(
+        f"Fill missing covers with: lovely_utils download covers --task {result.task_path}"
+    )
     if result.failed:
         raise typer.Exit(code=1)
+
+
+@app.command("covers")
+def covers(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        help="Series workbook path, for example 婴儿.xlsx.",
+    ),
+    cover_delay: float = typer.Option(
+        COVER_DELAY_SECONDS,
+        "--cover-delay",
+        help="Seconds to wait between cover downloads.",
+    ),
+):
+    """Download missing covers and embed thumbnails in the series workbook."""
+    try:
+        result = fill_task_covers(
+            task,
+            delay=cover_delay,
+            on_status=lambda message: typer.echo(message),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        "covers done: "
+        f"filled {result.filled}, reused {result.reused}, missing {result.missing}"
+    )
+    typer.echo(f"wrote {result.task_path}")
 
 
 @app.command("from-table")

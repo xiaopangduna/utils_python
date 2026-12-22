@@ -49,8 +49,6 @@ def _hit(video_id: str, title: str = "clip") -> SearchHit:
 COLLECT_TEST_KWARGS = {
     "search_delay": 0,
     "keyword_delay": 0,
-    "cover_delay": 0,
-    "download_covers": False,
 }
 
 
@@ -757,7 +755,11 @@ def test_download_cli_exposes_collect_and_from_table():
     assert "--keyword" in collect_help.stdout
     assert "--from" in collect_help.stdout
     assert "--search-delay" in collect_help.stdout
-    assert "--cover-delay" in collect_help.stdout
+    assert "--cover-delay" not in collect_help.stdout
+    covers_help = runner.invoke(app, ["download", "covers", "--help"])
+    assert covers_help.exit_code == 0
+    assert "--task" in covers_help.stdout
+    assert "--cover-delay" in covers_help.stdout
     assert table_help.exit_code == 0
     assert "--task" in table_help.stdout
     assert "--download-delay" in table_help.stdout
@@ -789,10 +791,6 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         "lovely_utils.download.cli.BilibiliSearcher",
         FakeBilibiliSearcher,
     )
-    monkeypatch.setattr(
-        "lovely_utils.download.collect.ensure_cover_file",
-        lambda *args, **kwargs: ("", ""),
-    )
     result = runner.invoke(
         app,
         [
@@ -807,8 +805,6 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             "--to",
             "2026-10-15",
             "--search-delay",
-            "0",
-            "--cover-delay",
             "0",
         ],
     )
@@ -870,12 +866,42 @@ def test_ensure_cover_file_reuses_cache(tmp_path: Path):
     assert path == str(cached)
 
 
-def test_collect_downloads_cover_and_embeds_image(
+def test_collect_writes_links_without_downloading_covers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    task = tmp_path / "婴儿.xlsx"
+    searcher = FakeSearcher(
+        {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
+    )
+
+    def fail_ensure(*args, **kwargs):
+        raise AssertionError("collect should not download covers")
+
+    monkeypatch.setattr(
+        "lovely_utils.download.covers.ensure_cover_file",
+        fail_ensure,
+    )
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 15),
+        date(2026, 10, 15),
+        searcher,
+        today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
+    )
+    videos, _ = load_catalog(task)
+    assert videos[0].video_id == "BV1aa"
+    assert videos[0].cover_url == "https://i0.hdslb.com/bfs/archive/cover.jpg"
+    assert videos[0].cover == ""
+
+
+def test_covers_command_downloads_cover_and_embeds_image(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     from PIL import Image
 
-    from lovely_utils.download.covers import cover_file_for
+    from lovely_utils.download.covers import cover_file_for, fill_task_covers
 
     task = tmp_path / "婴儿.xlsx"
     cover_dir = tmp_path / "婴儿.covers"
@@ -889,10 +915,6 @@ def test_collect_downloads_cover_and_embeds_image(
     searcher = FakeSearcher(
         {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
-    monkeypatch.setattr(
-        "lovely_utils.download.collect.ensure_cover_file",
-        fake_ensure,
-    )
     collect_videos(
         task,
         ["婴儿"],
@@ -900,12 +922,15 @@ def test_collect_downloads_cover_and_embeds_image(
         date(2026, 10, 15),
         searcher,
         today=date(2026, 10, 16),
-        search_delay=0,
-        keyword_delay=0,
-        cover_delay=0,
-        download_covers=True,
+        **COLLECT_TEST_KWARGS,
     )
+    monkeypatch.setattr(
+        "lovely_utils.download.covers.ensure_cover_file",
+        fake_ensure,
+    )
+    result = fill_task_covers(task, delay=0)
     videos, _ = load_catalog(task)
+    assert result.filled == 1
     assert videos[0].cover == str(cover_file_for(cover_dir, "BV1aa"))
 
     from openpyxl import load_workbook

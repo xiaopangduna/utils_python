@@ -31,9 +31,8 @@ from .catalog import (
     video_from_hit,
     window_dates,
 )
-from .covers import cover_dir_for, ensure_cover_file
+from .covers import attach_cached_cover, cover_dir_for
 from .pace import (
-    COVER_DELAY_SECONDS,
     KEYWORD_DELAY_SECONDS,
     SEARCH_DELAY_SECONDS,
     Sleeper,
@@ -68,8 +67,6 @@ class _CollectState:
     cover_dir: Path
     result: CollectResult
     search_delay: float
-    cover_delay: float
-    download_covers: bool
     sleeper: Sleeper | None
     on_status: StatusCallback | None
     searched_any: bool = False
@@ -85,8 +82,6 @@ def collect_videos(
     on_status: StatusCallback | None = None,
     search_delay: float = SEARCH_DELAY_SECONDS,
     keyword_delay: float = KEYWORD_DELAY_SECONDS,
-    cover_delay: float = COVER_DELAY_SECONDS,
-    download_covers: bool = True,
     sleeper: Sleeper | None = None,
 ) -> CollectResult:
     """Search each keyword by month window and merge hits into ``task_path``.
@@ -96,7 +91,8 @@ def collect_videos(
     probed on the original window; matching counts are skipped, and only
     uncovered gaps are searched. Search rows for one keyword stay
     non-overlapping. The workbook is saved after every window so an
-    interrupted run can resume.
+    interrupted run can resume. Collect writes video links and cover URLs;
+    local cover images are filled later by ``fill_task_covers``.
 
     Raises:
         ValueError: Keywords are empty, the platform is unsupported, or the
@@ -117,8 +113,6 @@ def collect_videos(
         cover_dir=cover_dir_for(task_path),
         result=CollectResult(task_path=task_path),
         search_delay=search_delay,
-        cover_delay=cover_delay,
-        download_covers=download_covers,
         sleeper=sleeper,
         on_status=on_status,
     )
@@ -128,14 +122,6 @@ def collect_videos(
             sleep_seconds(keyword_delay, sleeper)
         _collect_keyword(state, keyword, date_from, date_to)
 
-    if download_covers:
-        _fill_covers(
-            list(state.video_index.values()),
-            state.cover_dir,
-            cover_delay,
-            on_status,
-            sleeper,
-        )
     save_catalog(task_path, _sorted_videos(state.video_index), state.searches)
     return state.result
 
@@ -388,7 +374,6 @@ def _collect_window(
 
     added = 0
     seen_at = now_text()
-    window_rows: list[VideoRow] = []
     for hit in result.hits:
         current = state.video_index.get((hit.platform, hit.video_id))
         if current is None:
@@ -397,16 +382,7 @@ def _collect_window(
             added += 1
         else:
             merge_video(current, hit, keyword)
-        window_rows.append(current)
-
-    if state.download_covers:
-        _fill_covers(
-            window_rows,
-            state.cover_dir,
-            state.cover_delay,
-            state.on_status,
-            state.sleeper,
-        )
+        attach_cached_cover(current, state.cover_dir)
 
     if result.truncated or result.overflow:
         status = SEARCH_TRUNCATED
@@ -439,30 +415,6 @@ def _collect_window(
         state.on_status,
         f"{status} {label}: hits {len(result.hits)}, new {added}",
     )
-
-
-def _fill_covers(
-    videos: list[VideoRow],
-    cover_dir: Path,
-    cover_delay: float,
-    on_status: StatusCallback | None,
-    sleeper: Sleeper | None,
-) -> None:
-    for video in videos:
-        if video.cover and Path(video.cover).is_file():
-            continue
-        cover_url, cover_path = ensure_cover_file(
-            video.video_id,
-            cover_dir,
-            cover_url=video.cover_url,
-            delay=cover_delay,
-            on_status=on_status,
-            sleeper=sleeper,
-        )
-        if cover_url:
-            video.cover_url = cover_url
-        if cover_path:
-            video.cover = cover_path
 
 
 def _should_skip_after_probe(
