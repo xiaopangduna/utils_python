@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from pathlib import Path
+from zipfile import BadZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.workbook.workbook import Workbook as WorkbookType
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.worksheet import Worksheet
@@ -54,7 +56,8 @@ def load_catalog(path: Path) -> tuple[list[VideoRow], list[SearchRow]]:
     """Load videos and searches from ``path``. Missing files yield empty lists.
 
     Raises:
-        ValueError: A required sheet or column is missing.
+        ValueError: A required sheet or column is missing, or the workbook
+            cannot be read.
     """
     path = path.expanduser()
     if not path.exists():
@@ -62,14 +65,25 @@ def load_catalog(path: Path) -> tuple[list[VideoRow], list[SearchRow]]:
     if not path.is_file():
         raise ValueError(f"Catalog path is not a file: {path}")
 
-    workbook = load_workbook(path)
+    try:
+        workbook = load_workbook(path)
+    except (BadZipFile, InvalidFileException, KeyError, OSError) as exc:
+        raise ValueError(
+            f"Catalog workbook is unreadable: {path}. "
+            "The previous save looks incomplete."
+        ) from exc
     videos = _read_videos(workbook)
     searches = _read_searches(workbook)
     workbook.close()
     return videos, searches
 
 
-def save_catalog(path: Path, videos: list[VideoRow], searches: list[SearchRow]) -> Path:
+def save_catalog(
+    path: Path,
+    videos: list[VideoRow],
+    searches: list[SearchRow],
+    embed_covers: bool = True,
+) -> Path:
     """Write videos, searches, and a stats sheet to ``path``."""
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,12 +97,18 @@ def save_catalog(path: Path, videos: list[VideoRow], searches: list[SearchRow]) 
     searches_sheet = workbook.create_sheet(SEARCHES_SHEET)
     stats_sheet = workbook.create_sheet(STATS_SHEET)
 
-    _write_videos(videos_sheet, videos)
+    _write_videos(videos_sheet, videos, embed_covers=embed_covers)
     _write_searches(searches_sheet, searches)
     _write_stats(stats_sheet)
     _order_sheets(workbook)
-    workbook.save(path)
-    workbook.close()
+    tmp_path = path.with_name(f".{path.stem}.saving{path.suffix}")
+    try:
+        workbook.save(tmp_path)
+        tmp_path.replace(path)
+    finally:
+        workbook.close()
+        if tmp_path.exists():
+            tmp_path.unlink()
     return path
 
 
@@ -218,7 +238,11 @@ def _cell_text(value: object) -> str:
     return str(value).strip()
 
 
-def _write_videos(sheet: Worksheet, videos: list[VideoRow]) -> None:
+def _write_videos(
+    sheet: Worksheet,
+    videos: list[VideoRow],
+    embed_covers: bool = True,
+) -> None:
     _write_header(sheet, VIDEO_FIELDS)
     for row_index, video in enumerate(videos, start=2):
         values = [
@@ -246,9 +270,10 @@ def _write_videos(sheet: Worksheet, videos: list[VideoRow]) -> None:
         for column, value in enumerate(values, start=1):
             sheet.cell(row_index, column, value)
         _set_url_hyperlink(sheet, row_index, video.url)
-        _set_cover_image(sheet, row_index, video.cover)
+        if embed_covers:
+            _set_cover_image(sheet, row_index, video.cover)
         _set_path_hyperlink(sheet, row_index, video.path)
-        if video.cover:
+        if embed_covers and video.cover:
             sheet.row_dimensions[row_index].height = _COVER_ROW_HEIGHT
     _finish_table(sheet, VIDEO_FIELDS, len(videos))
     relevance_column = get_column_letter(VIDEO_FIELDS.index("relevance") + 1)

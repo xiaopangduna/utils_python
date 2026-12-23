@@ -1,0 +1,304 @@
+"""Local cover-review server for a series catalog."""
+
+from __future__ import annotations
+
+import json
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .covers import cover_file_for
+from .store import catalog_summary, load_catalog, update_video_review
+from .task import cover_dir_for, prepare_task
+
+REVIEW_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>封面审核</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: sans-serif; background: #111; color: #eee; }
+    header { position: sticky; top: 0; background: #1b1b1b; padding: 12px 16px;
+             display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
+             border-bottom: 1px solid #333; }
+    header strong { font-size: 18px; }
+    input, select, button { background: #222; color: #eee; border: 1px solid #444;
+                            border-radius: 6px; padding: 6px 8px; }
+    #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+            gap: 12px; padding: 16px; }
+    .card { background: #1c1c1c; border: 2px solid #333; border-radius: 10px;
+            overflow: hidden; cursor: pointer; }
+    .card.active { border-color: #4ea1ff; }
+    .card.yes { border-color: #3d9a5f; }
+    .card.no { border-color: #b55252; }
+    .card img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #000; display: block; }
+    .meta { padding: 8px 10px 10px; }
+    .title { font-size: 14px; line-height: 1.35; height: 2.7em; overflow: hidden; }
+    .sub { color: #aaa; font-size: 12px; margin-top: 4px; }
+    .help { color: #aaa; font-size: 12px; }
+    #empty { padding: 40px; text-align: center; color: #aaa; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>封面审核</strong>
+    <span id="summary"></span>
+    <select id="keepFilter">
+      <option value="pending">待审核</option>
+      <option value="yes">已保留</option>
+      <option value="no">已排除</option>
+      <option value="">全部</option>
+    </select>
+    <input id="query" placeholder="搜索标题 / BV号 / 作者">
+    <button id="prevPage">上一页</button>
+    <button id="nextPage">下一页</button>
+    <span class="help">Y 保留 · N 排除 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
+  </header>
+  <div id="grid"></div>
+  <div id="empty" hidden>没有符合条件的视频</div>
+  <script>
+    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0 };
+    const grid = document.getElementById("grid");
+    const empty = document.getElementById("empty");
+
+    async function loadSummary() {
+      const data = await fetch("/api/summary").then(r => r.json());
+      document.getElementById("summary").textContent =
+        `共 ${data.videos_total} · 待审 ${data.keep_pending} · 保留 ${data.keep_yes} · 排除 ${data.keep_no}`;
+    }
+
+    async function loadPage() {
+      const keep = document.getElementById("keepFilter").value;
+      const query = document.getElementById("query").value.trim();
+      const params = new URLSearchParams({
+        keep, q: query, offset: String(state.offset), limit: String(state.limit)
+      });
+      const data = await fetch("/api/videos?" + params.toString()).then(r => r.json());
+      state.items = data.items;
+      state.total = data.total;
+      state.index = 0;
+      render();
+      await loadSummary();
+    }
+
+    function render() {
+      grid.innerHTML = "";
+      empty.hidden = state.items.length > 0;
+      state.items.forEach((item, index) => {
+        const card = document.createElement("article");
+        card.className = "card" + (index === state.index ? " active" : "") +
+          (item.keep === "yes" ? " yes" : item.keep === "no" ? " no" : "");
+        card.innerHTML = `
+          <img src="${item.cover_src}" alt="">
+          <div class="meta">
+            <div class="title">${escapeHtml(item.title || item.video_id)}</div>
+            <div class="sub">${escapeHtml(item.video_id)} · ${escapeHtml(item.author || "")}
+              · ${escapeHtml(item.keep)}${item.relevance ? " · " + item.relevance : ""}</div>
+          </div>`;
+        card.onclick = () => { state.index = index; render(); };
+        grid.appendChild(card);
+      });
+      const active = grid.children[state.index];
+      if (active) active.scrollIntoView({ block: "nearest" });
+    }
+
+    async function review(patch) {
+      const item = state.items[state.index];
+      if (!item) return;
+      const response = await fetch("/api/review", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ video_id: item.video_id, ...patch })
+      });
+      const updated = await response.json();
+      state.items[state.index] = { ...item, ...updated };
+      if (document.getElementById("keepFilter").value === "pending" && updated.keep !== "pending") {
+        state.items.splice(state.index, 1);
+        if (state.index >= state.items.length) state.index = Math.max(0, state.items.length - 1);
+        if (!state.items.length) await loadPage();
+        else render();
+      } else {
+        render();
+      }
+      await loadSummary();
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+    }
+
+    document.getElementById("keepFilter").onchange = () => { state.offset = 0; loadPage(); };
+    document.getElementById("query").onchange = () => { state.offset = 0; loadPage(); };
+    document.getElementById("prevPage").onclick = () => {
+      state.offset = Math.max(0, state.offset - state.limit); loadPage();
+    };
+    document.getElementById("nextPage").onclick = () => {
+      if (state.offset + state.limit < state.total) { state.offset += state.limit; loadPage(); }
+    };
+    document.addEventListener("keydown", event => {
+      if (event.target.matches("input, select, textarea")) return;
+      if (event.key === "ArrowRight" || event.key === "j") {
+        state.index = Math.min(state.items.length - 1, state.index + 1); render();
+      } else if (event.key === "ArrowLeft" || event.key === "k") {
+        state.index = Math.max(0, state.index - 1); render();
+      } else if (event.key === "y" || event.key === "Y") {
+        review({ keep: "yes" });
+      } else if (event.key === "n" || event.key === "N") {
+        review({ keep: "no" });
+      } else if ("12345".includes(event.key)) {
+        review({ relevance: event.key });
+      } else if (event.key === "Enter" && state.items[state.index]) {
+        window.open(state.items[state.index].url, "_blank");
+      }
+    });
+    loadPage();
+  </script>
+</body>
+</html>
+"""
+
+
+def serve_review(
+    task_path: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+) -> ThreadingHTTPServer:
+    """Start the local review server and optionally open a browser."""
+    prepare_task(task_path, create=False)
+    server = ThreadingHTTPServer((host, port), _handler_for(task_path))
+    url = f"http://{host}:{server.server_address[1]}/"
+    if open_browser:
+        webbrowser.open(url)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    server.review_url = url  # type: ignore[attr-defined]
+    return server
+
+
+def run_review(
+    task_path: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+) -> None:
+    """Serve the review page until interrupted."""
+    server = serve_review(task_path, host=host, port=port, open_browser=open_browser)
+    print(f"review: {server.review_url}")  # type: ignore[attr-defined]
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
+    cover_dir = cover_dir_for(task_path)
+
+    class ReviewHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
+                self._send(200, REVIEW_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if parsed.path == "/api/summary":
+                self._json(200, catalog_summary(task_path))
+                return
+            if parsed.path == "/api/videos":
+                self._json(200, _list_videos(task_path, parse_qs(parsed.query)))
+                return
+            if parsed.path.startswith("/covers/"):
+                video_id = Path(parsed.path).stem
+                cover_path = cover_file_for(cover_dir, video_id)
+                if not cover_path.is_file():
+                    self._json(404, {"error": "cover not found"})
+                    return
+                self._send(200, cover_path.read_bytes(), "image/jpeg")
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/review":
+                self._json(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            try:
+                video = update_video_review(
+                    task_path,
+                    str(payload.get("video_id") or ""),
+                    keep=payload.get("keep"),
+                    relevance=payload.get("relevance"),
+                    note=payload.get("note"),
+                )
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, _video_payload(video))
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _json(self, status: int, payload: object) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(status, body, "application/json; charset=utf-8")
+
+        def _send(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return ReviewHandler
+
+
+def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, object]:
+    videos, _ = load_catalog(task_path)
+    keep = _first(query, "keep")
+    text = _first(query, "q").lower()
+    offset = int(_first(query, "offset") or 0)
+    limit = int(_first(query, "limit") or 60)
+    filtered = []
+    for video in videos:
+        if keep and video.keep != keep:
+            continue
+        haystack = f"{video.video_id} {video.title} {video.author} {video.keywords}".lower()
+        if text and text not in haystack:
+            continue
+        filtered.append(video)
+    page = filtered[offset : offset + limit]
+    return {
+        "total": len(filtered),
+        "offset": offset,
+        "limit": limit,
+        "items": [_video_payload(video) for video in page],
+    }
+
+
+def _video_payload(video) -> dict[str, str]:
+    return {
+        "video_id": video.video_id,
+        "title": video.title,
+        "author": video.author,
+        "url": video.url,
+        "keep": video.keep,
+        "relevance": video.relevance,
+        "note": video.note,
+        "keywords": video.keywords,
+        "cover_src": f"/covers/{video.video_id}.jpg" if video.cover else "",
+    }
+
+
+def _first(query: dict[str, list[str]], key: str) -> str:
+    values = query.get(key) or [""]
+    return values[0]

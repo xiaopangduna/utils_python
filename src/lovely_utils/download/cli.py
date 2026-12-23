@@ -15,6 +15,7 @@ from .inputs import collect_download_urls
 from .models import QUALITIES, DownloadResult, Quality
 from .pace import (
     COVER_DELAY_SECONDS,
+    COVER_WORKERS,
     DOWNLOAD_DELAY_SECONDS,
     KEYWORD_DELAY_SECONDS,
     PAGE_DELAY_SECONDS,
@@ -22,7 +23,11 @@ from .pace import (
     call_with_retry,
     sleep_seconds,
 )
+from .review import run_review
+from .store import load_catalog
 from .table_download import download_from_table
+from .task import prepare_task, resolve_task_dir
+from .workbook import save_catalog as export_workbook
 
 app = typer.Typer(name="download")
 
@@ -197,7 +202,7 @@ def collect(
     task: Path = typer.Option(
         ...,
         "--task",
-        help="Series workbook path, for example 婴儿.xlsx.",
+        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
     ),
     keyword: list[str] = typer.Option(
         ...,
@@ -237,7 +242,7 @@ def collect(
         help="Seconds to wait between search windows.",
     ),
 ):
-    """Search videos by keyword and date window, then write the series workbook."""
+    """Search videos by keyword and date window, then write the series catalog."""
     if platform != "bilibili":
         typer.secho(
             f"collect currently supports bilibili, got {platform}",
@@ -274,7 +279,8 @@ def collect(
     )
     typer.echo(f"wrote {result.task_path}")
     typer.echo(
-        "Review the videos sheet, score relevance from 1 to 5, and set keep to yes or no."
+        "Review covers with: "
+        f"lovely_utils download review --task {result.task_path}"
     )
     typer.echo(
         f"Fill missing covers with: lovely_utils download covers --task {result.task_path}"
@@ -288,19 +294,26 @@ def covers(
     task: Path = typer.Option(
         ...,
         "--task",
-        help="Series workbook path, for example 婴儿.xlsx.",
+        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
     ),
     cover_delay: float = typer.Option(
         COVER_DELAY_SECONDS,
         "--cover-delay",
-        help="Seconds to wait between cover downloads.",
+        help="Seconds each worker waits after a cover download.",
+    ),
+    cover_workers: int = typer.Option(
+        COVER_WORKERS,
+        "--cover-workers",
+        min=1,
+        help="Number of cover downloads to run at the same time.",
     ),
 ):
-    """Download missing covers and embed thumbnails in the series workbook."""
+    """Download missing covers into the series task directory."""
     try:
         result = fill_task_covers(
             task,
             delay=cover_delay,
+            workers=cover_workers,
             on_status=lambda message: typer.echo(message),
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
@@ -320,8 +333,7 @@ def from_table(
         ...,
         "--task",
         exists=False,
-        dir_okay=False,
-        help="Series workbook with reviewed keep values.",
+        help="Series task with reviewed keep values.",
     ),
     save_dir: Path = typer.Option(
         ...,
@@ -352,7 +364,7 @@ def from_table(
         help="Seconds to wait between video downloads.",
     ),
 ):
-    """Download keep=yes rows from a series workbook and write status back."""
+    """Download keep=yes rows from a series task and write status back."""
     if quality not in QUALITIES:
         allowed = ", ".join(QUALITIES)
         typer.secho(
@@ -392,3 +404,51 @@ def from_table(
     )
     if result.failed:
         raise typer.Exit(code=1)
+
+
+@app.command("review")
+def review(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Review server host."),
+    port: int = typer.Option(8765, "--port", help="Review server port."),
+    open_browser: bool = typer.Option(
+        True,
+        "--open/--no-open",
+        help="Open the review page in a browser.",
+    ),
+):
+    """Open a local page for reviewing covers and marking keep decisions."""
+    try:
+        run_review(task, host=host, port=port, open_browser=open_browser)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("export")
+def export_catalog(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--out",
+        help="Excel path to write. Defaults to the task directory name plus .xlsx.",
+    ),
+):
+    """Export the series catalog to Excel without embedding cover images."""
+    try:
+        task_dir = prepare_task(task, create=False)
+        videos, searches = load_catalog(task_dir)
+        destination = output or resolve_task_dir(task_dir).with_suffix(".xlsx")
+        export_workbook(destination, videos, searches, embed_covers=False)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"wrote {destination}")

@@ -1,6 +1,5 @@
 from datetime import date
 from pathlib import Path
-from typing import Self
 
 import pytest
 from typer.testing import CliRunner
@@ -26,8 +25,10 @@ from lovely_utils.download.catalog import (
 )
 from lovely_utils.download.collect import collect_videos
 from lovely_utils.download.models import DownloadResult
+from lovely_utils.download.store import load_catalog, save_catalog
 from lovely_utils.download.table_download import download_from_table
-from lovely_utils.download.workbook import load_catalog, save_catalog
+from lovely_utils.download.workbook import load_catalog as load_workbook_catalog
+from lovely_utils.download.workbook import save_catalog as save_workbook_catalog
 
 runner = CliRunner()
 
@@ -177,13 +178,14 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
             new_count="1",
         )
     ]
-    save_catalog(task, videos, searches)
-    loaded_videos, loaded_searches = load_catalog(task)
+    save_workbook_catalog(task, videos, searches)
+    loaded_videos, loaded_searches = load_workbook_catalog(task)
     assert loaded_videos[0].relevance == "4"
     assert loaded_videos[0].keep == KEEP_YES
     assert loaded_videos[0].note == "ok"
     assert loaded_videos[0].url == "https://www.bilibili.com/video/BV1xx"
     assert loaded_searches[0].status == SEARCH_DONE
+    assert not (tmp_path / ".婴儿.saving.xlsx").exists()
 
     from openpyxl import load_workbook
 
@@ -203,6 +205,20 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
     assert url_cell.hyperlink.target == "https://www.bilibili.com/video/BV1xx"
     assert workbook["videos"]["E2"].value == 4
     workbook.close()
+
+
+def test_load_catalog_rejects_truncated_workbook(tmp_path: Path):
+    from zipfile import ZipFile
+
+    task = tmp_path / "婴儿.xlsx"
+    with ZipFile(task, "w") as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", "<worksheet />")
+    try:
+        load_workbook_catalog(task)
+    except ValueError as exc:
+        assert "unreadable" in str(exc)
+    else:
+        raise AssertionError("truncated workbook should be rejected")
 
 
 def test_month_windows_and_split_range():
@@ -761,9 +777,16 @@ def test_download_cli_exposes_collect_and_from_table():
     assert covers_help.exit_code == 0
     assert "--task" in covers_help.stdout
     assert "--cover-delay" in covers_help.stdout
+    assert "--cover-workers" in covers_help.stdout
     assert table_help.exit_code == 0
     assert "--task" in table_help.stdout
     assert "--download-delay" in table_help.stdout
+    review_help = runner.invoke(app, ["download", "review", "--help"])
+    export_help = runner.invoke(app, ["download", "export", "--help"])
+    assert review_help.exit_code == 0
+    assert "--task" in review_help.stdout
+    assert export_help.exit_code == 0
+    assert "--out" in export_help.stdout
 
 
 def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -814,7 +837,7 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert videos[0].video_id == "BV1aa"
     assert searches[0].keyword == "婴儿"
     assert searches[0].hit_count == "1"
-    assert "Review the videos sheet" in result.stdout
+    assert "download review" in result.stdout
 
 
 def test_backoff_seconds_caps_at_ten_minutes():
@@ -858,28 +881,15 @@ def test_request_bytes_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
     waits: list[float] = []
     statuses: list[str] = []
 
-    class FakeResponse:
-        def __init__(self, fail: bool) -> None:
-            self.fail = fail
-
-        def read(self) -> bytes:
-            if self.fail:
-                raise IncompleteRead(b"x" * 1048576, 915748)
-            return b"full-cover"
-
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-    def fake_urlopen(request, timeout=20):
+    def fake_read(request, timeout=20):
         attempts["count"] += 1
-        return FakeResponse(fail=attempts["count"] == 1)
+        if attempts["count"] == 1:
+            raise IncompleteRead(b"x" * 1048576, 915748)
+        return b"full-cover"
 
     monkeypatch.setattr(
-        "lovely_utils.download.covers.urllib.request.urlopen",
-        fake_urlopen,
+        "lovely_utils.download.covers._read_response_bytes",
+        fake_read,
     )
     body = _request_bytes(
         "https://example.com/cover.jpg",
@@ -893,6 +903,46 @@ def test_request_bytes_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
     assert waits[0] == 30
     assert waits[-1] == 30
     assert any("retry cover BV1xx" in message for message in statuses)
+
+
+def test_cover_download_candidates_prefer_resized_bilibili_url():
+    from lovely_utils.download.covers import cover_download_candidates
+
+    original = "https://i0.hdslb.com/bfs/archive/cover.jpg"
+    assert cover_download_candidates(original) == [
+        f"{original}@672w_378h_1c.jpg",
+        original,
+    ]
+    already_resized = f"{original}@672w_378h_1c.jpg"
+    assert cover_download_candidates(already_resized) == [already_resized]
+    other = "https://example.com/cover.jpg"
+    assert cover_download_candidates(other) == [other]
+
+
+def test_download_cover_falls_back_to_original_url(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from lovely_utils.download.covers import download_cover
+
+    requested: list[str] = []
+
+    def fake_request(url, label, headers, on_status, sleeper):
+        requested.append(url)
+        if url.endswith("@672w_378h_1c.jpg"):
+            raise RuntimeError(f"Cover HTTP 404 for {url}")
+        return b"original-cover"
+
+    monkeypatch.setattr(
+        "lovely_utils.download.covers._request_bytes",
+        fake_request,
+    )
+    dest = tmp_path / "BV1xx.jpg"
+    download_cover("https://i0.hdslb.com/bfs/archive/cover.jpg", dest)
+    assert dest.read_bytes() == b"original-cover"
+    assert requested == [
+        "https://i0.hdslb.com/bfs/archive/cover.jpg@672w_378h_1c.jpg",
+        "https://i0.hdslb.com/bfs/archive/cover.jpg",
+    ]
 
 
 def test_ensure_cover_file_skips_incomplete_read(
@@ -980,7 +1030,7 @@ def test_covers_command_downloads_cover_and_embeds_image(
     from lovely_utils.download.covers import cover_file_for, fill_task_covers
 
     task = tmp_path / "婴儿.xlsx"
-    cover_dir = tmp_path / "婴儿.covers"
+    cover_dir = tmp_path / "婴儿" / "covers"
 
     def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
         path = cover_file_for(cover_dir_arg, video_id)
@@ -1004,14 +1054,157 @@ def test_covers_command_downloads_cover_and_embeds_image(
         "lovely_utils.download.covers.ensure_cover_file",
         fake_ensure,
     )
-    result = fill_task_covers(task, delay=0)
+    result = fill_task_covers(task, delay=0, workers=1)
     videos, _ = load_catalog(task)
     assert result.filled == 1
     assert videos[0].cover == str(cover_file_for(cover_dir, "BV1aa"))
+    assert cover_file_for(cover_dir, "BV1aa").is_file()
 
-    from openpyxl import load_workbook
 
-    workbook = load_workbook(task)
-    assert workbook["videos"]["D2"].value == str(cover_file_for(cover_dir, "BV1aa"))
-    assert workbook["videos"]._images
-    workbook.close()
+def _cover_video(video_id: str):
+    from lovely_utils.download.catalog import VideoRow
+
+    return VideoRow(
+        platform="bilibili",
+        video_id=video_id,
+        url=f"https://www.bilibili.com/video/{video_id}",
+        title="clip",
+        author="up",
+        tags="",
+        keywords="婴儿",
+        pubdate="2026-10-15 12:00:00",
+        duration="1:23",
+        play="10",
+        cover_url=f"https://example.com/{video_id}.jpg",
+    )
+
+
+def test_fill_task_covers_writes_workbook_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from lovely_utils.download.covers import cover_file_for, fill_task_covers
+
+    task = tmp_path / "婴儿.xlsx"
+    videos = [_cover_video("BV1aa"), _cover_video("BV1bb")]
+    save_catalog(task, videos, [])
+    save_calls = {"count": 0}
+    original_save = save_catalog
+
+    def counting_save(path, videos_arg, searches_arg):
+        save_calls["count"] += 1
+        return original_save(path, videos_arg, searches_arg)
+
+    def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
+        path = cover_file_for(cover_dir_arg, video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"jpeg")
+        return cover_url, str(path)
+
+    monkeypatch.setattr("lovely_utils.download.covers.save_catalog", counting_save)
+    monkeypatch.setattr("lovely_utils.download.covers.ensure_cover_file", fake_ensure)
+    result = fill_task_covers(task, delay=0, workers=2)
+    loaded, _ = load_catalog(task)
+    assert result.filled == 2
+    assert save_calls["count"] == 1
+    assert {row.video_id: row.cover for row in loaded} == {
+        "BV1aa": str(cover_file_for(tmp_path / "婴儿" / "covers", "BV1aa")),
+        "BV1bb": str(cover_file_for(tmp_path / "婴儿" / "covers", "BV1bb")),
+    }
+
+
+def test_fill_task_covers_downloads_in_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    import threading
+    import time
+
+    from lovely_utils.download.covers import cover_file_for, fill_task_covers
+
+    task = tmp_path / "婴儿.xlsx"
+    videos = [_cover_video("BV1aa"), _cover_video("BV1bb")]
+    save_catalog(task, videos, [])
+    active = {"count": 0, "max": 0}
+    lock = threading.Lock()
+
+    def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
+        with lock:
+            active["count"] += 1
+            active["max"] = max(active["max"], active["count"])
+        time.sleep(0.05)
+        path = cover_file_for(cover_dir_arg, video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"jpeg")
+        with lock:
+            active["count"] -= 1
+        return cover_url, str(path)
+
+    monkeypatch.setattr("lovely_utils.download.covers.ensure_cover_file", fake_ensure)
+    result = fill_task_covers(task, delay=0, workers=2)
+    assert result.filled == 2
+    assert active["max"] == 2
+
+
+def test_store_imports_legacy_workbook(tmp_path: Path):
+    from lovely_utils.download.catalog import VideoRow
+
+    task = tmp_path / "婴儿.xlsx"
+    save_workbook_catalog(
+        task,
+        [
+            VideoRow(
+                platform="bilibili",
+                video_id="BV1aa",
+                url="https://www.bilibili.com/video/BV1aa",
+                title="clip",
+                author="up",
+                tags="",
+                keywords="婴儿",
+                pubdate="2026-10-15 12:00:00",
+                duration="1:00",
+                play="1",
+                keep=KEEP_YES,
+                relevance="5",
+            )
+        ],
+        [],
+    )
+    videos, _ = load_catalog(task)
+    assert (tmp_path / "婴儿" / "catalog.sqlite").is_file()
+    assert videos[0].video_id == "BV1aa"
+    assert videos[0].keep == KEEP_YES
+    assert videos[0].relevance == "5"
+
+
+def test_review_server_updates_keep(tmp_path: Path):
+    import json
+    from urllib.request import Request, urlopen
+
+    from lovely_utils.download.covers import cover_file_for
+    from lovely_utils.download.review import serve_review
+    from lovely_utils.download.task import cover_dir_for
+
+    task = tmp_path / "婴儿"
+    videos = [_cover_video("BV1aa")]
+    save_catalog(task, videos, [])
+    cover_path = cover_file_for(cover_dir_for(task), "BV1aa")
+    cover_path.parent.mkdir(parents=True, exist_ok=True)
+    cover_path.write_bytes(b"jpeg")
+
+    server = serve_review(task, port=0, open_browser=False)
+    try:
+        base = server.review_url.rstrip("/")
+        listing = json.loads(urlopen(f"{base}/api/videos?keep=pending").read())
+        assert listing["total"] == 1
+        request = Request(
+            f"{base}/api/review",
+            data=json.dumps({"video_id": "BV1aa", "keep": "yes"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        updated = json.loads(urlopen(request).read())
+        assert updated["keep"] == "yes"
+        loaded, _ = load_catalog(task)
+        assert loaded[0].keep == KEEP_YES
+    finally:
+        server.shutdown()
+        server.server_close()

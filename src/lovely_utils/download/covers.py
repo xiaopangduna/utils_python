@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import ssl
+import threading
 import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request
@@ -16,6 +18,7 @@ from .bilibili.browser import api_headers, image_headers
 from .catalog import VideoRow
 from .pace import (
     COVER_DELAY_SECONDS,
+    COVER_WORKERS,
     Sleeper,
     StatusCallback,
     cooldown_after_limit,
@@ -24,10 +27,15 @@ from .pace import (
     sleep_seconds,
     wait_for_retry,
 )
-from .workbook import load_catalog, save_catalog
+from .store import load_catalog, save_catalog
+from .task import cover_dir_for as task_cover_dir_for
+from .task import prepare_task
 
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
-COVER_SAVE_EVERY = 25
+COVER_RESIZE_SUFFIX = "@672w_378h_1c.jpg"
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 5
+_RESIZABLE_COVER_HOSTS = (".hdslb.com", ".biliimg.com")
 CoverFetcher = Callable[[str], str]
 
 
@@ -41,9 +49,108 @@ class CoverFillResult:
     missing: int = 0
 
 
+class _KeepAlivePool:
+    """Reuse HTTP connections per thread when downloading covers."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._ssl_context = ssl.create_default_context()
+
+    def read(self, request: Request, timeout: float) -> bytes:
+        """GET ``request`` and return the response body, following redirects."""
+        url = request.full_url
+        headers = {key: value for key, value in request.header_items()}
+        for _ in range(_MAX_REDIRECTS + 1):
+            status, reason, response_headers, body = self._request_once(
+                url, headers, timeout
+            )
+            if status in _REDIRECT_CODES:
+                location = response_headers.get("Location")
+                if not location:
+                    raise RuntimeError(f"Cover redirect missing Location for {url}")
+                url = urllib.parse.urljoin(url, location)
+                continue
+            if status >= 400:
+                raise urllib.error.HTTPError(
+                    url, status, reason, response_headers, None
+                )
+            return body
+        raise RuntimeError(f"Cover redirected too many times for {request.full_url}")
+
+    def _request_once(
+        self,
+        url: str,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname
+        if not host:
+            raise RuntimeError(f"Cover URL is missing a host: {url}")
+        scheme = parsed.scheme or "https"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        connection = self._connection(scheme, host, port, timeout)
+        try:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            body = response.read()
+            if response.getheader("Connection", "").lower() == "close":
+                self._drop(scheme, host, port)
+            return response.status, response.reason, response.headers, body
+        except Exception:
+            self._drop(scheme, host, port)
+            raise
+
+    def _connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+    ) -> http.client.HTTPConnection:
+        cache: dict[tuple[str, str, int], http.client.HTTPConnection] = getattr(
+            self._local, "connections", None
+        )
+        if cache is None:
+            cache = {}
+            self._local.connections = cache
+        key = (scheme, host, port)
+        connection = cache.get(key)
+        if connection is None:
+            if scheme == "https":
+                connection = http.client.HTTPSConnection(
+                    host,
+                    port,
+                    timeout=timeout,
+                    context=self._ssl_context,
+                )
+            else:
+                connection = http.client.HTTPConnection(host, port, timeout=timeout)
+            cache[key] = connection
+        else:
+            connection.timeout = timeout
+        return connection
+
+    def _drop(self, scheme: str, host: str, port: int) -> None:
+        cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
+            self._local, "connections", None
+        )
+        if not cache:
+            return
+        connection = cache.pop((scheme, host, port), None)
+        if connection is not None:
+            connection.close()
+
+
+_CONNECTION_POOL = _KeepAlivePool()
+
+
 def cover_dir_for(task_path: Path) -> Path:
-    """Return the cover cache directory next to the series workbook."""
-    return task_path.with_name(f"{task_path.stem}.covers")
+    """Return the cover cache directory for a series task."""
+    return task_cover_dir_for(task_path)
 
 
 def cover_file_for(cover_dir: Path, video_id: str) -> Path:
@@ -59,6 +166,30 @@ def normalize_cover_url(url: str) -> str:
     if cleaned.startswith("http://"):
         return "https://" + cleaned[len("http://") :]
     return cleaned
+
+
+def resized_cover_url(url: str) -> str:
+    """Return a smaller Bilibili CDN cover URL when the host supports resizing."""
+    cleaned = normalize_cover_url(url)
+    parsed = urllib.parse.urlparse(cleaned)
+    host = parsed.hostname or ""
+    if not host.endswith(_RESIZABLE_COVER_HOSTS):
+        return cleaned
+    filename = parsed.path.rsplit("/", 1)[-1]
+    if "@" in filename:
+        return cleaned
+    return f"{cleaned}{COVER_RESIZE_SUFFIX}"
+
+
+def cover_download_candidates(cover_url: str) -> list[str]:
+    """Return download URLs, preferring a resized Bilibili cover first."""
+    url = normalize_cover_url(cover_url)
+    if not url:
+        return []
+    resized = resized_cover_url(url)
+    if resized != url:
+        return [resized, url]
+    return [url]
 
 
 def existing_cover_path(cover_dir: Path, video_id: str) -> Path | None:
@@ -86,47 +217,68 @@ def fill_task_covers(
     fetch_url: CoverFetcher | None = None,
     on_status: StatusCallback | None = None,
     sleeper: Sleeper | None = None,
+    workers: int = COVER_WORKERS,
 ) -> CoverFillResult:
-    """Fill missing covers for a series workbook and rewrite the table.
+    """Fill missing covers for a series task and write cover URLs back.
+
+    Cover files are cached locally during download. The catalog is written
+    once at the end.
 
     Raises:
-        ValueError: ``task_path`` is missing or is not a catalog workbook.
+        ValueError: ``task_path`` is missing or is not a catalog task.
     """
-    task_path = task_path.expanduser()
-    if not task_path.is_file():
-        raise ValueError(f"Catalog path is not a file: {task_path}")
+    if workers < 1:
+        raise ValueError(f"Cover workers must be at least 1: {workers}")
+    task_path = prepare_task(task_path, create=False)
     videos, searches = load_catalog(task_path)
     cover_dir = cover_dir_for(task_path)
     result = CoverFillResult(task_path=task_path)
-    pending_save = 0
     total = len(videos)
-    for index, video in enumerate(videos, start=1):
-        if attach_cached_cover(video, cover_dir):
-            result.reused += 1
-            continue
-        if on_status is not None:
-            on_status(f"cover {index}/{total} {video.video_id}")
-        cover_url, cover_path = ensure_cover_file(
-            video.video_id,
-            cover_dir,
-            cover_url=video.cover_url,
-            delay=delay,
-            fetch_url=fetch_url,
-            on_status=on_status,
-            sleeper=sleeper,
-        )
-        if cover_url:
-            video.cover_url = cover_url
-        if cover_path:
-            video.cover = cover_path
-            result.filled += 1
-            pending_save += 1
-        else:
-            result.missing += 1
-        if pending_save >= COVER_SAVE_EVERY:
-            save_catalog(task_path, videos, searches)
-            pending_save = 0
-    save_catalog(task_path, videos, searches)
+    pending: list[tuple[int, VideoRow]] = []
+    status_lock = threading.Lock()
+
+    def emit(message: str) -> None:
+        if on_status is None:
+            return
+        with status_lock:
+            on_status(message)
+
+    try:
+        for index, video in enumerate(videos, start=1):
+            if attach_cached_cover(video, cover_dir):
+                result.reused += 1
+                continue
+            pending.append((index, video))
+
+        def download_one(item: tuple[int, VideoRow]) -> tuple[VideoRow, str, str]:
+            index, video = item
+            emit(f"cover {index}/{total} {video.video_id}")
+            cover_url, cover_path = ensure_cover_file(
+                video.video_id,
+                cover_dir,
+                cover_url=video.cover_url,
+                delay=delay,
+                fetch_url=fetch_url,
+                on_status=emit,
+                sleeper=sleeper,
+            )
+            return video, cover_url, cover_path
+
+        if pending:
+            worker_count = min(workers, len(pending))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [executor.submit(download_one, item) for item in pending]
+                for future in as_completed(futures):
+                    video, cover_url, cover_path = future.result()
+                    if cover_url:
+                        video.cover_url = cover_url
+                    if cover_path:
+                        video.cover = cover_path
+                        result.filled += 1
+                    else:
+                        result.missing += 1
+    finally:
+        save_catalog(task_path, videos, searches)
     return result
 
 
@@ -160,19 +312,28 @@ def download_cover(
         RuntimeError: The cover request failed with a non-retryable error.
         ValueError: ``cover_url`` is empty.
     """
-    url = normalize_cover_url(cover_url)
-    if not url:
+    candidates = cover_download_candidates(cover_url)
+    if not candidates:
         raise ValueError("Cover URL is empty")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    body = _request_bytes(
-        url,
-        label=f"cover {dest.stem}",
-        headers=image_headers("https://www.bilibili.com/"),
-        on_status=on_status,
-        sleeper=sleeper,
-    )
-    dest.write_bytes(body)
-    return dest
+    last_error: RuntimeError | None = None
+    for index, url in enumerate(candidates):
+        try:
+            body = _request_bytes(
+                url,
+                label=f"cover {dest.stem}",
+                headers=image_headers("https://www.bilibili.com/"),
+                on_status=on_status,
+                sleeper=sleeper,
+            )
+        except RuntimeError as exc:
+            last_error = exc
+            if index == len(candidates) - 1:
+                raise
+            continue
+        dest.write_bytes(body)
+        return dest
+    raise last_error or RuntimeError(f"Cover download failed for {cover_url}")
 
 
 def ensure_cover_file(
@@ -254,6 +415,11 @@ def _request_json(
         wait_for_retry(attempt, label, on_status=on_status, sleeper=sleeper)
 
 
+def _read_response_bytes(request: Request, timeout: float) -> bytes:
+    """Read one HTTP response body, reusing a keep-alive connection."""
+    return _CONNECTION_POOL.read(request, timeout)
+
+
 def _request_bytes(
     url: str,
     label: str,
@@ -266,8 +432,7 @@ def _request_bytes(
     recovered = False
     while True:
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                body = response.read()
+            body = _read_response_bytes(request, timeout=20)
             if recovered:
                 cooldown_after_limit(on_status=on_status, sleeper=sleeper)
             return body

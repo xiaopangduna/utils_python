@@ -31,14 +31,15 @@ from .catalog import (
     video_from_hit,
     window_dates,
 )
-from .covers import attach_cached_cover, cover_dir_for
+from .covers import attach_cached_cover
 from .pace import (
     KEYWORD_DELAY_SECONDS,
     SEARCH_DELAY_SECONDS,
     Sleeper,
     sleep_seconds,
 )
-from .workbook import load_catalog, save_catalog
+from .store import load_catalog, save_catalog
+from .task import cover_dir_for, prepare_task
 
 StatusCallback = Callable[[str], None]
 
@@ -102,6 +103,7 @@ def collect_videos(
     if searcher.platform not in SUPPORTED_COLLECT_PLATFORMS:
         raise ValueError(f"Collect is not supported for platform: {searcher.platform}")
 
+    task_path = prepare_task(task_path, create=True)
     videos, searches = load_catalog(task_path)
     state = _CollectState(
         task_path=task_path,

@@ -19,7 +19,8 @@ from .catalog import (
 from .dispatcher import download_video
 from .models import QUALITIES, DownloadResult, Quality
 from .pace import DOWNLOAD_DELAY_SECONDS, Sleeper, call_with_retry, sleep_seconds
-from .workbook import load_catalog, save_catalog
+from .store import load_catalog, save_catalog
+from .task import prepare_task
 
 ProgressCallback = Callable[[str], None]
 DownloadFunc = Callable[..., object]
@@ -57,8 +58,10 @@ def download_from_table(
         ValueError: ``quality`` is unknown, or the catalog cannot be read.
     """
     task_path = task_path.expanduser()
-    if not task_path.is_file():
-        raise FileNotFoundError(f"Catalog file does not exist: {task_path}")
+    try:
+        task_path = prepare_task(task_path, create=False)
+    except ValueError as exc:
+        raise FileNotFoundError(f"Catalog task does not exist: {task_path}") from exc
     if quality not in QUALITIES:
         allowed = ", ".join(QUALITIES)
         raise ValueError(f"quality must be one of {allowed}, got {quality}")
