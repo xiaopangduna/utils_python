@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -210,7 +211,7 @@ def ensure_cover_file(
         )
         sleep_seconds(delay, sleeper)
         return url, str(path)
-    except (RuntimeError, ValueError, OSError) as exc:
+    except (RuntimeError, ValueError, OSError, http.client.HTTPException) as exc:
         if on_status is not None:
             on_status(f"cover {video_id} skipped: {exc}")
         return url, ""
@@ -273,7 +274,12 @@ def _request_bytes(
         except urllib.error.HTTPError as exc:
             if not is_retryable_http(exc.code):
                 raise RuntimeError(f"Cover HTTP {exc.code} for {url}") from exc
-        except (urllib.error.URLError, TimeoutError):
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            OSError,
+        ):
             pass
         recovered = True
         attempt += 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import re
 import urllib.error
@@ -270,7 +271,12 @@ class BilibiliSearcher:
                     raise RuntimeError(
                         f"Bilibili search HTTP {exc.code} for {url}"
                     ) from exc
-            except (urllib.error.URLError, TimeoutError):
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                http.client.HTTPException,
+                OSError,
+            ):
                 pass
             recovered = True
             attempt += 1

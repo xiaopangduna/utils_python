@@ -1,5 +1,6 @@
 from datetime import date
 from pathlib import Path
+from typing import Self
 
 import pytest
 from typer.testing import CliRunner
@@ -846,6 +847,81 @@ def test_call_with_retry_waits_for_retryable_error():
     assert attempts["count"] == 3
     assert waits[:2] == [30, 60]
     assert waits[-1] == 30
+
+
+def test_request_bytes_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
+    from http.client import IncompleteRead
+
+    from lovely_utils.download.covers import _request_bytes
+
+    attempts = {"count": 0}
+    waits: list[float] = []
+    statuses: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, fail: bool) -> None:
+            self.fail = fail
+
+        def read(self) -> bytes:
+            if self.fail:
+                raise IncompleteRead(b"x" * 1048576, 915748)
+            return b"full-cover"
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(request, timeout=20):
+        attempts["count"] += 1
+        return FakeResponse(fail=attempts["count"] == 1)
+
+    monkeypatch.setattr(
+        "lovely_utils.download.covers.urllib.request.urlopen",
+        fake_urlopen,
+    )
+    body = _request_bytes(
+        "https://example.com/cover.jpg",
+        "cover BV1xx",
+        {},
+        statuses.append,
+        waits.append,
+    )
+    assert body == b"full-cover"
+    assert attempts["count"] == 2
+    assert waits[0] == 30
+    assert waits[-1] == 30
+    assert any("retry cover BV1xx" in message for message in statuses)
+
+
+def test_ensure_cover_file_skips_incomplete_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from http.client import IncompleteRead
+
+    from lovely_utils.download.covers import ensure_cover_file
+
+    statuses: list[str] = []
+
+    def fail_download(*args, **kwargs):
+        raise IncompleteRead(b"partial", 10)
+
+    monkeypatch.setattr(
+        "lovely_utils.download.covers.download_cover",
+        fail_download,
+    )
+    url, path = ensure_cover_file(
+        "BV1xx",
+        tmp_path / "covers",
+        cover_url="https://example.com/cover.jpg",
+        delay=0,
+        on_status=statuses.append,
+        sleeper=lambda seconds: None,
+    )
+    assert url == "https://example.com/cover.jpg"
+    assert path == ""
+    assert any("cover BV1xx skipped:" in message for message in statuses)
 
 
 def test_ensure_cover_file_reuses_cache(tmp_path: Path):
