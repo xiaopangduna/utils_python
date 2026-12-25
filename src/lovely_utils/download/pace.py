@@ -11,11 +11,12 @@ Sleeper = Callable[[float], None]
 PAGE_DELAY_SECONDS = 3.0
 SEARCH_DELAY_SECONDS = 5.0
 KEYWORD_DELAY_SECONDS = 8.0
-COVER_DELAY_SECONDS = 0.2
-COVER_WORKERS = 4
+COVER_DELAY_SECONDS = 1.0
+COVER_WORKERS = 2
 DOWNLOAD_DELAY_SECONDS = 10.0
 COOLDOWN_AFTER_LIMIT_SECONDS = 30.0
 BACKOFF_SECONDS = (30.0, 60.0, 120.0, 300.0, 600.0)
+NETWORK_BACKOFF_SECONDS = (2.0, 4.0, 8.0, 15.0, 30.0)
 
 RETRYABLE_HTTP_CODES = frozenset({412, 429, 500, 502, 503, 504})
 RETRYABLE_API_CODES = frozenset({-352, -412, -509, -799})
@@ -55,6 +56,14 @@ def backoff_seconds(attempt: int) -> float:
     return BACKOFF_SECONDS[index]
 
 
+def network_backoff_seconds(attempt: int) -> float:
+    """Return a short wait for DNS, timeout, and connection errors."""
+    if attempt <= 1:
+        return NETWORK_BACKOFF_SECONDS[0]
+    index = min(attempt - 1, len(NETWORK_BACKOFF_SECONDS) - 1)
+    return NETWORK_BACKOFF_SECONDS[index]
+
+
 def is_retryable_http(code: int) -> bool:
     """Return True when an HTTP status should be retried after waiting."""
     return code in RETRYABLE_HTTP_CODES or code >= 500
@@ -79,11 +88,18 @@ def wait_for_retry(
     label: str,
     on_status: StatusCallback | None = None,
     sleeper: Sleeper | None = None,
+    *,
+    rate_limited: bool = True,
+    reason: str = "",
 ) -> float:
     """Wait with backoff and report the retry. Return the waited seconds."""
-    delay = backoff_seconds(attempt)
+    delay = (
+        backoff_seconds(attempt) if rate_limited else network_backoff_seconds(attempt)
+    )
     if on_status is not None:
-        on_status(f"rate limited, wait {int(delay)}s, retry {label}")
+        prefix = "rate limited" if rate_limited else "temporary error"
+        detail = f" ({reason})" if reason else ""
+        on_status(f"{prefix}{detail}, wait {int(delay)}s, retry {label}")
     sleep_seconds(delay, sleeper)
     return delay
 

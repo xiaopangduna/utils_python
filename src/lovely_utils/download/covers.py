@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -12,7 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.request import Request
+from urllib.request import Request, urlopen
 
 from .bilibili.browser import api_headers, image_headers
 from .catalog import VideoRow
@@ -32,9 +31,7 @@ from .task import cover_dir_for as task_cover_dir_for
 from .task import prepare_task
 
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
-COVER_RESIZE_SUFFIX = "@672w_378h_1c.jpg"
-_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
-_MAX_REDIRECTS = 5
+COVER_RESIZE_SUFFIX = "@320w_180h_1c.jpg"
 _RESIZABLE_COVER_HOSTS = (".hdslb.com", ".biliimg.com")
 CoverFetcher = Callable[[str], str]
 
@@ -47,105 +44,6 @@ class CoverFillResult:
     filled: int = 0
     reused: int = 0
     missing: int = 0
-
-
-class _KeepAlivePool:
-    """Reuse HTTP connections per thread when downloading covers."""
-
-    def __init__(self) -> None:
-        self._local = threading.local()
-        self._ssl_context = ssl.create_default_context()
-
-    def read(self, request: Request, timeout: float) -> bytes:
-        """GET ``request`` and return the response body, following redirects."""
-        url = request.full_url
-        headers = {key: value for key, value in request.header_items()}
-        for _ in range(_MAX_REDIRECTS + 1):
-            status, reason, response_headers, body = self._request_once(
-                url, headers, timeout
-            )
-            if status in _REDIRECT_CODES:
-                location = response_headers.get("Location")
-                if not location:
-                    raise RuntimeError(f"Cover redirect missing Location for {url}")
-                url = urllib.parse.urljoin(url, location)
-                continue
-            if status >= 400:
-                raise urllib.error.HTTPError(
-                    url, status, reason, response_headers, None
-                )
-            return body
-        raise RuntimeError(f"Cover redirected too many times for {request.full_url}")
-
-    def _request_once(
-        self,
-        url: str,
-        headers: dict[str, str],
-        timeout: float,
-    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
-        parsed = urllib.parse.urlparse(url)
-        host = parsed.hostname
-        if not host:
-            raise RuntimeError(f"Cover URL is missing a host: {url}")
-        scheme = parsed.scheme or "https"
-        port = parsed.port or (443 if scheme == "https" else 80)
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-        connection = self._connection(scheme, host, port, timeout)
-        try:
-            connection.request("GET", path, headers=headers)
-            response = connection.getresponse()
-            body = response.read()
-            if response.getheader("Connection", "").lower() == "close":
-                self._drop(scheme, host, port)
-            return response.status, response.reason, response.headers, body
-        except Exception:
-            self._drop(scheme, host, port)
-            raise
-
-    def _connection(
-        self,
-        scheme: str,
-        host: str,
-        port: int,
-        timeout: float,
-    ) -> http.client.HTTPConnection:
-        cache: dict[tuple[str, str, int], http.client.HTTPConnection] = getattr(
-            self._local, "connections", None
-        )
-        if cache is None:
-            cache = {}
-            self._local.connections = cache
-        key = (scheme, host, port)
-        connection = cache.get(key)
-        if connection is None:
-            if scheme == "https":
-                connection = http.client.HTTPSConnection(
-                    host,
-                    port,
-                    timeout=timeout,
-                    context=self._ssl_context,
-                )
-            else:
-                connection = http.client.HTTPConnection(host, port, timeout=timeout)
-            cache[key] = connection
-        else:
-            connection.timeout = timeout
-        return connection
-
-    def _drop(self, scheme: str, host: str, port: int) -> None:
-        cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
-            self._local, "connections", None
-        )
-        if not cache:
-            return
-        connection = cache.pop((scheme, host, port), None)
-        if connection is not None:
-            connection.close()
-
-
-_CONNECTION_POOL = _KeepAlivePool()
 
 
 def cover_dir_for(task_path: Path) -> Path:
@@ -218,6 +116,7 @@ def fill_task_covers(
     on_status: StatusCallback | None = None,
     sleeper: Sleeper | None = None,
     workers: int = COVER_WORKERS,
+    month: str = "",
 ) -> CoverFillResult:
     """Fill missing covers for a series task and write cover URLs back.
 
@@ -244,7 +143,11 @@ def fill_task_covers(
             on_status(message)
 
     try:
-        for index, video in enumerate(videos, start=1):
+        scoped = [
+            video for video in videos if not month or video.pubdate.startswith(month)
+        ]
+        total = len(scoped)
+        for index, video in enumerate(scoped, start=1):
             if attach_cached_cover(video, cover_dir):
                 result.reused += 1
                 continue
@@ -416,8 +319,9 @@ def _request_json(
 
 
 def _read_response_bytes(request: Request, timeout: float) -> bytes:
-    """Read one HTTP response body, reusing a keep-alive connection."""
-    return _CONNECTION_POOL.read(request, timeout)
+    """Read one HTTP response body, honoring the process proxy settings."""
+    with urlopen(request, timeout=timeout) as response:
+        return response.read()
 
 
 def _request_bytes(
@@ -429,23 +333,35 @@ def _request_bytes(
 ) -> bytes:
     request = Request(url, headers=headers)
     attempt = 0
-    recovered = False
+    recovered_from_limit = False
     while True:
         try:
             body = _read_response_bytes(request, timeout=20)
-            if recovered:
+            if recovered_from_limit:
                 cooldown_after_limit(on_status=on_status, sleeper=sleeper)
             return body
         except urllib.error.HTTPError as exc:
             if not is_retryable_http(exc.code):
                 raise RuntimeError(f"Cover HTTP {exc.code} for {url}") from exc
+            rate_limited = exc.code in {412, 429}
+            reason = f"HTTP {exc.code}"
+            recovered_from_limit = recovered_from_limit or rate_limited
         except (
             urllib.error.URLError,
             TimeoutError,
             http.client.HTTPException,
             OSError,
-        ):
-            pass
-        recovered = True
+        ) as exc:
+            rate_limited = False
+            reason = (
+                str(exc.reason) if isinstance(exc, urllib.error.URLError) else str(exc)
+            )
         attempt += 1
-        wait_for_retry(attempt, label, on_status=on_status, sleeper=sleeper)
+        wait_for_retry(
+            attempt,
+            label,
+            on_status=on_status,
+            sleeper=sleeper,
+            rate_limited=rate_limited,
+            reason=reason,
+        )

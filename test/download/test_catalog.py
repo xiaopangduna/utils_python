@@ -778,6 +778,7 @@ def test_download_cli_exposes_collect_and_from_table():
     assert "--task" in covers_help.stdout
     assert "--cover-delay" in covers_help.stdout
     assert "--cover-workers" in covers_help.stdout
+    assert "--month" in covers_help.stdout
     assert table_help.exit_code == 0
     assert "--task" in table_help.stdout
     assert "--download-delay" in table_help.stdout
@@ -900,8 +901,8 @@ def test_request_bytes_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
     )
     assert body == b"full-cover"
     assert attempts["count"] == 2
-    assert waits[0] == 30
-    assert waits[-1] == 30
+    assert waits == [2]
+    assert any("temporary error" in message for message in statuses)
     assert any("retry cover BV1xx" in message for message in statuses)
 
 
@@ -910,10 +911,10 @@ def test_cover_download_candidates_prefer_resized_bilibili_url():
 
     original = "https://i0.hdslb.com/bfs/archive/cover.jpg"
     assert cover_download_candidates(original) == [
-        f"{original}@672w_378h_1c.jpg",
+        f"{original}@320w_180h_1c.jpg",
         original,
     ]
-    already_resized = f"{original}@672w_378h_1c.jpg"
+    already_resized = f"{original}@320w_180h_1c.jpg"
     assert cover_download_candidates(already_resized) == [already_resized]
     other = "https://example.com/cover.jpg"
     assert cover_download_candidates(other) == [other]
@@ -928,7 +929,7 @@ def test_download_cover_falls_back_to_original_url(
 
     def fake_request(url, label, headers, on_status, sleeper):
         requested.append(url)
-        if url.endswith("@672w_378h_1c.jpg"):
+        if url.endswith("@320w_180h_1c.jpg"):
             raise RuntimeError(f"Cover HTTP 404 for {url}")
         return b"original-cover"
 
@@ -940,7 +941,7 @@ def test_download_cover_falls_back_to_original_url(
     download_cover("https://i0.hdslb.com/bfs/archive/cover.jpg", dest)
     assert dest.read_bytes() == b"original-cover"
     assert requested == [
-        "https://i0.hdslb.com/bfs/archive/cover.jpg@672w_378h_1c.jpg",
+        "https://i0.hdslb.com/bfs/archive/cover.jpg@320w_180h_1c.jpg",
         "https://i0.hdslb.com/bfs/archive/cover.jpg",
     ]
 
@@ -1079,6 +1080,45 @@ def _cover_video(video_id: str):
     )
 
 
+def test_fill_task_covers_can_limit_to_one_month(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from lovely_utils.download.covers import cover_file_for, fill_task_covers
+
+    task = tmp_path / "婴儿"
+    october = _cover_video("BV1aa")
+    september = _cover_video("BV1bb")
+    september.pubdate = "2026-09-02 08:00:00"
+    save_catalog(task, [october, september], [])
+    downloaded: list[str] = []
+
+    def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
+        downloaded.append(video_id)
+        path = cover_file_for(cover_dir_arg, video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"jpeg")
+        return cover_url, str(path)
+
+    monkeypatch.setattr("lovely_utils.download.covers.ensure_cover_file", fake_ensure)
+    result = fill_task_covers(task, delay=0, workers=1, month="2026-10")
+    assert result.filled == 1
+    assert downloaded == ["BV1aa"]
+    assert cover_file_for(tmp_path / "婴儿" / "covers", "BV1aa").is_file()
+    assert not cover_file_for(tmp_path / "婴儿" / "covers", "BV1bb").is_file()
+
+
+def test_prepare_task_does_not_copy_legacy_covers(tmp_path: Path):
+    from lovely_utils.download.task import prepare_task
+
+    task = tmp_path / "婴儿"
+    save_catalog(task, [_cover_video("BV1aa")], [])
+    legacy = tmp_path / "婴儿.covers"
+    legacy.mkdir()
+    (legacy / "BV1aa.jpg").write_bytes(b"legacy-cover")
+    prepare_task(task, create=False)
+    assert not (task / "covers" / "BV1aa.jpg").exists()
+
+
 def test_fill_task_covers_writes_workbook_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -1177,6 +1217,7 @@ def test_store_imports_legacy_workbook(tmp_path: Path):
 
 def test_review_server_updates_keep(tmp_path: Path):
     import json
+    from urllib.parse import quote
     from urllib.request import Request, urlopen
 
     from lovely_utils.download.covers import cover_file_for
@@ -1195,6 +1236,22 @@ def test_review_server_updates_keep(tmp_path: Path):
         base = server.review_url.rstrip("/")
         listing = json.loads(urlopen(f"{base}/api/videos?keep=pending").read())
         assert listing["total"] == 1
+        month_listing = json.loads(
+            urlopen(f"{base}/api/videos?keep=pending&month=2026-10").read()
+        )
+        assert month_listing["total"] == 1
+        other_month = json.loads(
+            urlopen(f"{base}/api/videos?keep=pending&month=2026-09").read()
+        )
+        assert other_month["total"] == 0
+        keyword_listing = json.loads(
+            urlopen(f"{base}/api/videos?keep=pending&keyword={quote('婴儿')}").read()
+        )
+        assert keyword_listing["total"] == 1
+        filters = json.loads(urlopen(f"{base}/api/filters").read())
+        assert filters["months"] == ["2026-10"]
+        assert filters["keywords"] == ["婴儿"]
+        assert filters["default_month"] == "2026-10"
         request = Request(
             f"{base}/api/review",
             data=json.dumps({"video_id": "BV1aa", "keep": "yes"}).encode(),

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 CATALOG_NAME = "catalog.sqlite"
@@ -85,26 +84,10 @@ def _existing_workbook(task_path: Path, task_dir: Path) -> Path | None:
 
 
 def _import_legacy_covers(task_dir: Path) -> None:
-    """Copy legacy cover files into the task directory when needed."""
+    """Create the task cover directory without copying bulky legacy files.
+
+    Review covers are downloaded again at the chosen CDN size. Copying the old
+    ``{task}.covers`` originals would restore several gigabytes of images.
+    """
     destination = task_dir / COVERS_DIRNAME
     destination.mkdir(parents=True, exist_ok=True)
-    legacy = legacy_cover_dir(task_dir)
-    if not legacy.is_dir():
-        return
-    thumbs = legacy / "thumbs"
-    sources = []
-    if thumbs.is_dir():
-        sources.append(thumbs)
-    sources.append(legacy)
-    copied = 0
-    for source_dir in sources:
-        for source in source_dir.glob("*.jpg"):
-            target = destination / source.name
-            if target.is_file() and target.stat().st_size > 0:
-                continue
-            if source.stat().st_size <= 0:
-                continue
-            shutil.copy2(source, target)
-            copied += 1
-        if copied:
-            break

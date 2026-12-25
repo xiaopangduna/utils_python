@@ -307,6 +307,11 @@ def covers(
         min=1,
         help="Number of cover downloads to run at the same time.",
     ),
+    month: str = typer.Option(
+        "",
+        "--month",
+        help="Only download covers for one publish month, for example 2026-10.",
+    ),
 ):
     """Download missing covers into the series task directory."""
     try:
@@ -314,6 +319,7 @@ def covers(
             task,
             delay=cover_delay,
             workers=cover_workers,
+            month=month,
             on_status=lambda message: typer.echo(message),
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
