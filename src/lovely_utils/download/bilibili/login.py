@@ -194,7 +194,8 @@ def login_with_qr(
     save_qr_png(login_url, png_path)
     if on_status is not None:
         on_status(f"Scan the QR code with the Bilibili app. Image: {png_path}")
-        on_status(render_qr_ascii(login_url))
+        if qr_png_path is None:
+            on_status(render_qr_ascii(login_url))
 
     deadline = time.monotonic() + timeout_seconds
     last_message = ""
@@ -222,6 +223,7 @@ def ensure_bilibili_login(
     cookies_path: Path | None = None,
     on_status: StatusCallback | None = None,
     relogin: bool = False,
+    qr_png_path: Path | None = None,
 ) -> Path:
     """Return a logged-in cookies file, running QR login when needed."""
     target = (cookies_path or default_cookies_path()).expanduser()
@@ -229,4 +231,8 @@ def ensure_bilibili_login(
         if on_status is not None:
             on_status(f"Using saved Bilibili login: {target}")
         return target
-    return login_with_qr(target, on_status=on_status)
+    return login_with_qr(
+        target,
+        qr_png_path=qr_png_path,
+        on_status=on_status,
+    )

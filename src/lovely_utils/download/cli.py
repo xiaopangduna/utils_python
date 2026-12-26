@@ -10,9 +10,6 @@ from .bilibili.search import BilibiliSearcher
 from .catalog import parse_iso_date
 from .collect import collect_videos
 from .covers import fill_task_covers
-from .dispatcher import download_video
-from .inputs import collect_download_urls
-from .models import QUALITIES, DownloadResult, Quality
 from .pace import (
     COVER_DELAY_SECONDS,
     COVER_WORKERS,
@@ -20,14 +17,10 @@ from .pace import (
     KEYWORD_DELAY_SECONDS,
     PAGE_DELAY_SECONDS,
     SEARCH_DELAY_SECONDS,
-    call_with_retry,
-    sleep_seconds,
 )
 from .review import run_review
-from .store import load_catalog
-from .table_download import download_from_table
-from .task import prepare_task, resolve_task_dir
-from .workbook import save_catalog as export_workbook
+from .task import resolve_task_dir
+from .video_download import download_task_videos
 
 app = typer.Typer(name="download")
 
@@ -60,126 +53,6 @@ def login(
     typer.secho(f"logged in: {path}", fg=typer.colors.GREEN)
 
 
-@app.command("video")
-def video(
-    url: list[str] | None = typer.Option(
-        None,
-        "--url",
-        help="Video page URL. Repeat to download more than one.",
-    ),
-    url_file: list[Path] | None = typer.Option(
-        None,
-        "--url-file",
-        exists=False,
-        dir_okay=False,
-        help="Text file with one URL per line. Repeat to load more than one file.",
-    ),
-    save_dir: Path = typer.Option(
-        ...,
-        "--save-dir",
-        file_okay=False,
-        help="Directory to save downloaded videos.",
-    ),
-    quality: str = typer.Option(
-        "best",
-        "--quality",
-        help="best, 4k, 1080p, 720p, or 480p.",
-    ),
-    login: bool = typer.Option(
-        False,
-        "--login/--no-login",
-        help="Use the logged-in path. Scans a QR code when no valid session exists.",
-    ),
-    cookies: Path | None = typer.Option(
-        None,
-        "--cookies",
-        exists=False,
-        dir_okay=False,
-        help="Netscape cookies file. On the login path this is also the save location.",
-    ),
-    download_delay: float = typer.Option(
-        DOWNLOAD_DELAY_SECONDS,
-        "--download-delay",
-        help="Seconds to wait between video downloads.",
-    ),
-):
-    """Download videos with or without a Bilibili login."""
-    if quality not in QUALITIES:
-        allowed = ", ".join(QUALITIES)
-        typer.secho(
-            f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED
-        )
-        raise typer.Exit(code=1)
-
-    selected_quality: Quality = quality  # type: ignore[assignment]
-    try:
-        urls = collect_download_urls(url, url_file)
-    except (FileNotFoundError, ValueError) as exc:
-        typer.secho(str(exc), fg=typer.colors.RED)
-        raise typer.Exit(code=1) from exc
-
-    total = len(urls)
-    failed: list[tuple[str, str]] = []
-    succeeded = 0
-    shared_cookies = cookies
-    if login:
-        try:
-            shared_cookies = ensure_bilibili_login(
-                cookies,
-                on_status=lambda message: typer.echo(message),
-            )
-        except (FileNotFoundError, RuntimeError, ValueError) as exc:
-            typer.secho(str(exc), fg=typer.colors.RED)
-            raise typer.Exit(code=1) from exc
-
-    for index, item in enumerate(urls, start=1):
-        if index > 1:
-            sleep_seconds(download_delay)
-        typer.echo(f"[{index}/{total}] {item}")
-        last_status = ""
-
-        def report(status: str, current: int = index, count: int = total) -> None:
-            nonlocal last_status
-            if status == last_status:
-                return
-            last_status = status
-            typer.echo(f"  [{current}/{count}] {status}")
-
-        try:
-            result = call_with_retry(
-                lambda url=item: download_video(
-                    url,
-                    save_dir,
-                    quality=selected_quality,
-                    cookies=shared_cookies,
-                    login=False,
-                    on_progress=report,
-                ),
-                label=item,
-                on_status=lambda message: typer.echo(message),
-            )
-        except (FileNotFoundError, RuntimeError, ValueError) as exc:
-            failed.append((item, str(exc)))
-            typer.secho(f"[{index}/{total}] failed: {exc}", fg=typer.colors.RED)
-            continue
-        if not isinstance(result, DownloadResult):
-            failed.append((item, "unexpected download result"))
-            typer.secho(
-                f"[{index}/{total}] failed: unexpected download result",
-                fg=typer.colors.RED,
-            )
-            continue
-        succeeded += 1
-        typer.secho(
-            f"[{index}/{total}] saved {result.path}",
-            fg=typer.colors.GREEN,
-        )
-
-    typer.echo(f"done: {succeeded} succeeded, {len(failed)} failed")
-    if failed:
-        raise typer.Exit(code=1)
-
-
 def _resolve_search_cookies(
     cookies: Path | None,
     login: bool,
@@ -202,7 +75,7 @@ def collect(
     task: Path = typer.Option(
         ...,
         "--task",
-        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
+        help="Series task directory, for example 婴儿.",
     ),
     keyword: list[str] = typer.Option(
         ...,
@@ -279,8 +152,8 @@ def collect(
     )
     typer.echo(f"wrote {result.task_path}")
     typer.echo(
-        "Review covers with: "
-        f"lovely_utils download review --task {result.task_path}"
+        "Open the workbench with: "
+        f"lovely_utils download app --task {result.task_path}"
     )
     typer.echo(
         f"Fill missing covers with: lovely_utils download covers --task {result.task_path}"
@@ -294,7 +167,7 @@ def covers(
     task: Path = typer.Option(
         ...,
         "--task",
-        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
+        help="Series task directory, for example 婴儿.",
     ),
     cover_delay: float = typer.Option(
         COVER_DELAY_SECONDS,
@@ -333,24 +206,13 @@ def covers(
     typer.echo(f"wrote {result.task_path}")
 
 
-@app.command("from-table")
-def from_table(
+@app.command("video")
+def video(
     task: Path = typer.Option(
         ...,
         "--task",
         exists=False,
-        help="Series task with reviewed keep values.",
-    ),
-    save_dir: Path = typer.Option(
-        ...,
-        "--save-dir",
-        file_okay=False,
-        help="Directory to save downloaded videos.",
-    ),
-    quality: str = typer.Option(
-        "best",
-        "--quality",
-        help="best, 4k, 1080p, 720p, or 480p.",
+        help="Series task with reviewed is_download values.",
     ),
     login: bool = typer.Option(
         False,
@@ -370,15 +232,7 @@ def from_table(
         help="Seconds to wait between video downloads.",
     ),
 ):
-    """Download keep=yes rows from a series task and write status back."""
-    if quality not in QUALITIES:
-        allowed = ", ".join(QUALITIES)
-        typer.secho(
-            f"quality must be one of {allowed}, got {quality}", fg=typer.colors.RED
-        )
-        raise typer.Exit(code=1)
-
-    selected_quality: Quality = quality  # type: ignore[assignment]
+    """Download is_download=1 rows into the series videos folder."""
     shared_cookies = cookies
     if login:
         try:
@@ -391,10 +245,8 @@ def from_table(
             raise typer.Exit(code=1) from exc
 
     try:
-        result = download_from_table(
+        result = download_task_videos(
             task,
-            save_dir,
-            quality=selected_quality,
             cookies=shared_cookies,
             on_status=lambda message: typer.echo(message),
             download_delay=download_delay,
@@ -406,10 +258,44 @@ def from_table(
     typer.echo(
         "done: "
         f"{result.succeeded} succeeded, {result.failed} failed, "
+        f"{result.already_downloaded} already downloaded, "
         f"{result.skipped} skipped, {result.pending_review} pending review"
     )
     if result.failed:
         raise typer.Exit(code=1)
+
+
+@app.command("app")
+def workbench(
+    task: Path = typer.Option(
+        ...,
+        "--task",
+        help=(
+            "Series task folder, for example 婴儿. Empty folders are "
+            "initialized; existing task folders are opened."
+        ),
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Workbench server host."),
+    port: int = typer.Option(8765, "--port", help="Workbench server port."),
+    open_browser: bool = typer.Option(
+        True,
+        "--open/--no-open",
+        help="Open the workbench in a browser.",
+    ),
+):
+    """Open the local workbench for collect, review, covers, and download."""
+    try:
+        resolve_task_dir(task)
+        run_review(
+            task,
+            host=host,
+            port=port,
+            open_browser=open_browser,
+            create=True,
+        )
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command("review")
@@ -417,44 +303,18 @@ def review(
     task: Path = typer.Option(
         ...,
         "--task",
-        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
+        help=(
+            "Series task folder, for example 婴儿. Empty folders are "
+            "initialized; existing task folders are opened."
+        ),
     ),
-    host: str = typer.Option("127.0.0.1", "--host", help="Review server host."),
-    port: int = typer.Option(8765, "--port", help="Review server port."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Workbench server host."),
+    port: int = typer.Option(8765, "--port", help="Workbench server port."),
     open_browser: bool = typer.Option(
         True,
         "--open/--no-open",
-        help="Open the review page in a browser.",
+        help="Open the workbench in a browser.",
     ),
 ):
-    """Open a local page for reviewing covers and marking keep decisions."""
-    try:
-        run_review(task, host=host, port=port, open_browser=open_browser)
-    except (FileNotFoundError, RuntimeError, ValueError) as exc:
-        typer.secho(str(exc), fg=typer.colors.RED)
-        raise typer.Exit(code=1) from exc
-
-
-@app.command("export")
-def export_catalog(
-    task: Path = typer.Option(
-        ...,
-        "--task",
-        help="Series task path, for example 婴儿 or 婴儿.xlsx.",
-    ),
-    output: Path | None = typer.Option(
-        None,
-        "--out",
-        help="Excel path to write. Defaults to the task directory name plus .xlsx.",
-    ),
-):
-    """Export the series catalog to Excel without embedding cover images."""
-    try:
-        task_dir = prepare_task(task, create=False)
-        videos, searches = load_catalog(task_dir)
-        destination = output or resolve_task_dir(task_dir).with_suffix(".xlsx")
-        export_workbook(destination, videos, searches, embed_covers=False)
-    except (FileNotFoundError, RuntimeError, ValueError) as exc:
-        typer.secho(str(exc), fg=typer.colors.RED)
-        raise typer.Exit(code=1) from exc
-    typer.echo(f"wrote {destination}")
+    """Open the local workbench. Same page as download app."""
+    workbench(task=task, host=host, port=port, open_browser=open_browser)

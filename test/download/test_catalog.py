@@ -7,13 +7,12 @@ from typer.testing import CliRunner
 from lovely_utils.cli import app
 from lovely_utils.download.bilibili.search import parse_search_hit
 from lovely_utils.download.catalog import (
-    KEEP_NO,
-    KEEP_YES,
+    HAS_DOWNLOAD_YES,
+    IS_DOWNLOAD_NO,
+    IS_DOWNLOAD_YES,
     SEARCH_DONE,
     SEARCH_PARTIAL,
     SEARCH_TRUNCATED,
-    STATUS_DOWNLOADED,
-    STATUS_SKIPPED,
     SearchHit,
     SearchRangeResult,
     collapse_daily_searches,
@@ -24,11 +23,11 @@ from lovely_utils.download.catalog import (
     split_range,
 )
 from lovely_utils.download.collect import collect_videos
+from lovely_utils.download.files import sha256_file
 from lovely_utils.download.models import DownloadResult
 from lovely_utils.download.store import load_catalog, save_catalog
-from lovely_utils.download.table_download import download_from_table
-from lovely_utils.download.workbook import load_catalog as load_workbook_catalog
-from lovely_utils.download.workbook import save_catalog as save_workbook_catalog
+from lovely_utils.download.task import video_file_for
+from lovely_utils.download.video_download import download_task_videos
 
 runner = CliRunner()
 
@@ -43,7 +42,6 @@ def _hit(video_id: str, title: str = "clip") -> SearchHit:
         tags="婴儿,日常",
         pubdate="2026-10-15 12:00:00",
         duration="1:23",
-        play="10",
         cover_url="https://i0.hdslb.com/bfs/archive/cover.jpg",
     )
 
@@ -68,8 +66,11 @@ class FakeSearcher:
     def probe_range(
         self, keyword: str, date_from: date, date_to: date
     ) -> SearchRangeResult:
-        result = self._lookup(keyword, date_from, date_to)
         self.probes.append((keyword, date_from.isoformat(), date_to.isoformat()))
+        try:
+            result = self._lookup(keyword, date_from, date_to)
+        except KeyError:
+            return SearchRangeResult(overflow=True, num_results=1000)
         return SearchRangeResult(
             hits=[],
             truncated=result.truncated,
@@ -146,10 +147,10 @@ def test_parse_search_hit_strips_highlight_and_filters_day():
     assert outside is None
 
 
-def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
+def test_catalog_roundtrip_preserves_review_fields(tmp_path: Path):
     from lovely_utils.download.catalog import SearchRow, VideoRow
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     videos = [
         VideoRow(
             platform="bilibili",
@@ -161,9 +162,8 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
             keywords="婴儿",
             pubdate="2026-10-15 12:00:00",
             duration="1:00",
-            play="8",
             relevance="4",
-            keep=KEEP_YES,
+            is_download=IS_DOWNLOAD_YES,
             note="ok",
         )
     ]
@@ -178,47 +178,30 @@ def test_workbook_roundtrip_preserves_review_fields(tmp_path: Path):
             new_count="1",
         )
     ]
-    save_workbook_catalog(task, videos, searches)
-    loaded_videos, loaded_searches = load_workbook_catalog(task)
+    save_catalog(task, videos, searches)
+    loaded_videos, loaded_searches = load_catalog(task)
     assert loaded_videos[0].relevance == "4"
-    assert loaded_videos[0].keep == KEEP_YES
+    assert loaded_videos[0].is_download == IS_DOWNLOAD_YES
     assert loaded_videos[0].note == "ok"
     assert loaded_videos[0].url == "https://www.bilibili.com/video/BV1xx"
+    assert loaded_videos[0].has_download == "0"
     assert loaded_searches[0].status == SEARCH_DONE
-    assert not (tmp_path / ".婴儿.saving.xlsx").exists()
-
-    from openpyxl import load_workbook
-
-    workbook = load_workbook(task)
-    headers = [cell.value for cell in workbook["videos"][1]]
-    assert headers[:7] == [
-        "platform",
-        "video_id",
-        "url",
-        "cover",
-        "relevance",
-        "keep",
-        "status",
-    ]
-    url_cell = workbook["videos"]["C2"]
-    assert url_cell.hyperlink is not None
-    assert url_cell.hyperlink.target == "https://www.bilibili.com/video/BV1xx"
-    assert workbook["videos"]["E2"].value == 4
-    workbook.close()
+    assert (task / "catalog.sqlite").is_file()
 
 
-def test_load_catalog_rejects_truncated_workbook(tmp_path: Path):
-    from zipfile import ZipFile
+def test_load_catalog_rejects_outdated_schema(tmp_path: Path):
+    import sqlite3
 
-    task = tmp_path / "婴儿.xlsx"
-    with ZipFile(task, "w") as archive:
-        archive.writestr("xl/worksheets/sheet1.xml", "<worksheet />")
-    try:
-        load_workbook_catalog(task)
-    except ValueError as exc:
-        assert "unreadable" in str(exc)
-    else:
-        raise AssertionError("truncated workbook should be rejected")
+    task = tmp_path / "婴儿"
+    task.mkdir()
+    db_path = task / "catalog.sqlite"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "CREATE TABLE videos (platform TEXT, video_id TEXT, keep TEXT, play TEXT)"
+        )
+        connection.commit()
+    with pytest.raises(ValueError, match="outdated"):
+        load_catalog(task)
 
 
 def test_month_windows_and_split_range():
@@ -284,7 +267,7 @@ def test_collapse_daily_searches_merges_month_windows():
 
 
 def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     searcher = FakeSearcher(
         {
             ("婴儿", "2026-10-15"): SearchRangeResult(
@@ -307,13 +290,13 @@ def test_collect_writes_daily_rows_and_deduplicates(tmp_path: Path):
     assert len(videos) == 2
     shared = next(row for row in videos if row.video_id == "BV1aa")
     assert shared.keywords == "婴儿,宝宝"
-    assert shared.keep == "pending"
+    assert shared.is_download == ""
     assert [row.keyword for row in searches] == ["婴儿", "宝宝"]
     assert all(row.status == SEARCH_DONE for row in searches)
 
 
 def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     first = FakeSearcher(
         {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
@@ -328,7 +311,7 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
     )
     videos, searches = load_catalog(task)
     videos[0].relevance = "5"
-    videos[0].keep = KEEP_YES
+    videos[0].is_download = IS_DOWNLOAD_YES
     videos[0].note = "keep this"
     save_catalog(task, videos, searches)
 
@@ -350,14 +333,14 @@ def test_collect_skips_done_search_and_keeps_review(tmp_path: Path):
     assert second.calls == []
     assert loaded[0].video_id == "BV1aa"
     assert loaded[0].relevance == "5"
-    assert loaded[0].keep == KEEP_YES
+    assert loaded[0].is_download == IS_DOWNLOAD_YES
     assert loaded[0].note == "keep this"
 
 
 def test_collect_researches_when_hit_count_changes(tmp_path: Path):
     from lovely_utils.download.catalog import SEARCH_DONE, SearchRow, VideoRow
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     save_catalog(
         task,
         [
@@ -371,7 +354,6 @@ def test_collect_researches_when_hit_count_changes(tmp_path: Path):
                 keywords="婴儿",
                 pubdate="2026-10-15 12:00:00",
                 duration="1:00",
-                play="8",
             )
         ],
         [
@@ -409,7 +391,7 @@ def test_collect_researches_when_hit_count_changes(tmp_path: Path):
 def test_collect_fills_only_uncovered_gap(tmp_path: Path):
     from lovely_utils.download.catalog import SEARCH_DONE, SearchRow, VideoRow
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     save_catalog(
         task,
         [
@@ -423,7 +405,6 @@ def test_collect_fills_only_uncovered_gap(tmp_path: Path):
                 keywords="婴儿",
                 pubdate="2026-06-10 12:00:00",
                 duration="1:00",
-                play="8",
             )
         ],
         [
@@ -448,6 +429,10 @@ def test_collect_fills_only_uncovered_gap(tmp_path: Path):
                 hits=[_hit("BV1cc")],
                 num_results=1,
             ),
+            ("婴儿", "2026-06-01", "2026-06-20"): SearchRangeResult(
+                overflow=True,
+                num_results=1000,
+            ),
         }
     )
     result = collect_videos(
@@ -463,7 +448,10 @@ def test_collect_fills_only_uncovered_gap(tmp_path: Path):
     assert result.skipped == 1
     assert result.new_videos == 1
     assert {row.video_id for row in videos} == {"BV1aa", "BV1cc"}
-    assert searcher.probes == [("婴儿", "2026-06-01", "2026-06-18")]
+    assert searcher.probes == [
+        ("婴儿", "2026-06-01", "2026-06-18"),
+        ("婴儿", "2026-06-01", "2026-06-20"),
+    ]
     assert searcher.calls == [("婴儿", "2026-06-19", "2026-06-20")]
     assert [(row.date_from, row.date_to, row.status) for row in searches] == [
         ("2026-06-01", "2026-06-18", SEARCH_DONE),
@@ -474,7 +462,7 @@ def test_collect_fills_only_uncovered_gap(tmp_path: Path):
 def test_collect_replaces_overlapping_windows(tmp_path: Path):
     from lovely_utils.download.catalog import SEARCH_DONE, SearchRow
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     save_catalog(
         task,
         [],
@@ -526,16 +514,158 @@ def test_collect_replaces_overlapping_windows(tmp_path: Path):
     )
     _, searches = load_catalog(task)
     assert result.skipped == 1
-    assert [(row.date_from, row.date_to, row.hit_count) for row in searches] == [
-        ("2026-06-01", "2026-06-18", "127"),
-        ("2026-06-19", "2026-06-30", "1"),
+    assert [
+        (row.date_from, row.date_to, row.status, row.hit_count) for row in searches
+    ] == [
+        ("2026-06-01", "2026-06-30", SEARCH_DONE, "80"),
     ]
+    assert ("婴儿", "2026-06-01", "2026-06-30") in searcher.probes
 
 
 def test_bilibili_searcher_uses_totalrank():
     from lovely_utils.download.bilibili.search import BilibiliSearcher
 
     assert BilibiliSearcher.order == "totalrank"
+
+
+def _search_item(video_id: str, pub_ts: int) -> dict:
+    return {
+        "bvid": video_id,
+        "title": video_id,
+        "author": "up",
+        "tag": "婴儿",
+        "pubdate": pub_ts,
+        "duration": "1:00",
+        "pic": "",
+    }
+
+
+def _search_payload(
+    items: list[dict],
+    num_results: int,
+    num_pages: int = 1,
+) -> dict:
+    return {
+        "code": 0,
+        "data": {
+            "numResults": num_results,
+            "numPages": num_pages,
+            "result": items,
+        },
+    }
+
+
+class ScriptedSearcher:
+    """Drive BilibiliSearcher with canned pages and no network."""
+
+    def __init__(self, pages: list[dict]):
+        from lovely_utils.download.bilibili.search import BilibiliSearcher
+
+        self.pages = list(pages)
+        self.requested_pages: list[int] = []
+        self.searcher = BilibiliSearcher(page_delay=0, sleeper=lambda _seconds: None)
+        self.searcher._ensure_opener = lambda: object()
+        self.searcher._search_page = self._search_page
+
+    def _search_page(self, keyword: str, begin: int, end: int, page: int) -> dict:
+        self.requested_pages.append(page)
+        if not self.pages:
+            raise AssertionError(f"unexpected search page {page} for {keyword}")
+        return self.pages.pop(0)
+
+
+def test_page_has_out_of_range_detects_leaked_publish_time():
+    from lovely_utils.download.bilibili.search import page_has_out_of_range
+
+    begin, end = day_bounds(date(2026, 10, 15))
+    inside = _search_payload([_search_item("BV1in", begin + 10)], 1)
+    leaked = _search_payload([_search_item("BV1out", begin - 10)], 1000, 50)
+    assert page_has_out_of_range(inside, begin, end) is False
+    assert page_has_out_of_range(leaked, begin, end) is True
+
+
+def test_search_range_retries_unfiltered_first_page():
+    begin, _ = day_bounds(date(2026, 10, 15))
+    scripted = ScriptedSearcher(
+        [
+            _search_payload([_search_item("BV1old", begin - 100)], 1000, 50),
+            _search_payload([_search_item("BV1ok", begin + 20)], 1),
+        ]
+    )
+    result = scripted.searcher.search_range(
+        "婴儿", date(2026, 10, 15), date(2026, 10, 15)
+    )
+    assert result.overflow is False
+    assert result.num_results == 1
+    assert [hit.video_id for hit in result.hits] == ["BV1ok"]
+    assert scripted.requested_pages == [1, 1]
+
+
+def test_search_range_fails_when_date_filter_keeps_leaking():
+    from lovely_utils.download.bilibili.search import DATE_FILTER_RETRY_LIMIT
+
+    begin, _ = day_bounds(date(2026, 10, 15))
+    leaked = _search_payload([_search_item("BV1old", begin - 100)], 1000, 50)
+    scripted = ScriptedSearcher([leaked] * (DATE_FILTER_RETRY_LIMIT + 1))
+    with pytest.raises(RuntimeError, match="ignored the date filter"):
+        scripted.searcher.search_range("婴儿", date(2026, 10, 15), date(2026, 10, 16))
+    assert scripted.requested_pages == [1] * (DATE_FILTER_RETRY_LIMIT + 1)
+
+
+def test_search_range_splits_only_after_in_range_overflow():
+    begin, _ = day_bounds(date(2026, 10, 15))
+    scripted = ScriptedSearcher(
+        [_search_payload([_search_item("BV1ok", begin + 20)], 1000, 50)]
+    )
+    result = scripted.searcher.search_range(
+        "婴儿", date(2026, 10, 15), date(2026, 10, 16)
+    )
+    assert result.overflow is True
+    assert result.hits == []
+    assert scripted.requested_pages == [1]
+
+
+def test_search_range_retries_later_page_then_drops_leftover_leaks():
+    from lovely_utils.download.bilibili.search import DATE_FILTER_RETRY_LIMIT
+
+    begin, _ = day_bounds(date(2026, 10, 15))
+    first = _search_payload([_search_item("BV1aa", begin + 10)], 2, 2)
+    leaked = _search_payload([_search_item("BV1old", begin - 10)], 2, 2)
+    recovered = _search_payload([_search_item("BV1bb", begin + 20)], 2, 2)
+    scripted = ScriptedSearcher([first, leaked, recovered])
+    result = scripted.searcher.search_range(
+        "婴儿", date(2026, 10, 15), date(2026, 10, 15)
+    )
+    assert [hit.video_id for hit in result.hits] == ["BV1aa", "BV1bb"]
+    assert scripted.requested_pages == [1, 2, 2]
+
+    mixed = _search_payload(
+        [_search_item("BV1cc", begin + 30), _search_item("BV1old", begin - 10)],
+        2,
+        2,
+    )
+    leftover = ScriptedSearcher([first, *([mixed] * (DATE_FILTER_RETRY_LIMIT + 1))])
+    leftover_result = leftover.searcher.search_range(
+        "婴儿", date(2026, 10, 15), date(2026, 10, 15)
+    )
+    assert [hit.video_id for hit in leftover_result.hits] == ["BV1aa", "BV1cc"]
+    assert leftover.requested_pages == [1] + [2] * (DATE_FILTER_RETRY_LIMIT + 1)
+
+
+def test_probe_range_retries_unfiltered_count():
+    begin, _ = day_bounds(date(2026, 10, 15))
+    scripted = ScriptedSearcher(
+        [
+            _search_payload([_search_item("BV1old", begin - 100)], 1000, 50),
+            _search_payload([_search_item("BV1ok", begin + 20)], 95, 5),
+        ]
+    )
+    result = scripted.searcher.probe_range(
+        "婴儿", date(2026, 10, 15), date(2026, 10, 15)
+    )
+    assert result.num_results == 95
+    assert result.overflow is False
+    assert scripted.requested_pages == [1, 1]
 
 
 def test_browser_headers_look_like_chrome_requests():
@@ -563,7 +693,7 @@ def test_browser_headers_look_like_chrome_requests():
 
 
 def test_collect_marks_today_partial_and_retries(tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     first = FakeSearcher(
         {("婴儿", "2026-10-16"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
@@ -599,7 +729,7 @@ def test_collect_marks_today_partial_and_retries(tmp_path: Path):
 
 
 def test_collect_marks_truncated_day(tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     searcher = FakeSearcher(
         {
             ("婴儿", "2026-10-15"): SearchRangeResult(
@@ -623,7 +753,7 @@ def test_collect_marks_truncated_day(tmp_path: Path):
 
 
 def test_collect_searches_one_month_window(tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     searcher = FakeSearcher(
         {
             ("婴儿", "2026-10-01", "2026-10-31"): SearchRangeResult(
@@ -649,10 +779,86 @@ def test_collect_searches_one_month_window(tmp_path: Path):
     assert searches[0].status == SEARCH_DONE
 
 
-def test_collect_splits_overflow_window(tmp_path: Path):
-    from lovely_utils.download.catalog import SEARCH_SPLIT
+def test_collect_records_run_history(tmp_path: Path):
+    from lovely_utils.download.catalog import COLLECT_RUN_DONE, COLLECT_RUN_FAILED
+    from lovely_utils.download.store import (
+        load_collect_runs,
+        save_catalog,
+        start_collect_run,
+    )
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
+    searcher = FakeSearcher(
+        {
+            ("婴儿", "2026-10-15"): SearchRangeResult(
+                hits=[_hit("BV1aa")],
+                num_results=1,
+            )
+        }
+    )
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 15),
+        date(2026, 10, 15),
+        searcher,
+        today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
+    )
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 15),
+        date(2026, 10, 15),
+        FakeSearcher(
+            {
+                ("婴儿", "2026-10-15"): SearchRangeResult(
+                    hits=[_hit("BV1aa")],
+                    num_results=1,
+                )
+            }
+        ),
+        today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
+    )
+    runs = load_collect_runs(task)
+    assert [row.status for row in runs] == [COLLECT_RUN_DONE, COLLECT_RUN_DONE]
+    assert runs[0].platform == "bilibili"
+    assert runs[0].keywords == "婴儿"
+    assert runs[0].date_from == "2026-10-15"
+    assert runs[0].skipped == 1
+    assert runs[0].videos_total == 1
+    assert runs[1].new_count == 1
+    assert runs[1].searched == 1
+    videos, searches = load_catalog(task)
+    save_catalog(task, videos, searches)
+    assert len(load_collect_runs(task)) == 2
+
+    start_collect_run(task, ["婴儿"], "2026-10-15", "2026-10-15")
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 15),
+        date(2026, 10, 15),
+        FakeSearcher(
+            {
+                ("婴儿", "2026-10-15"): SearchRangeResult(
+                    hits=[_hit("BV1aa")],
+                    num_results=1,
+                )
+            }
+        ),
+        today=date(2026, 10, 16),
+        **COLLECT_TEST_KWARGS,
+    )
+    interrupted = load_collect_runs(task)
+    assert interrupted[1].status == COLLECT_RUN_FAILED
+    assert interrupted[1].error == "interrupted"
+    assert interrupted[1].platform == "bilibili"
+
+
+def test_collect_splits_overflow_window(tmp_path: Path):
+    task = tmp_path / "婴儿"
     searcher = FakeSearcher(
         {
             ("婴儿", "2026-10-01", "2026-10-31"): SearchRangeResult(
@@ -683,18 +889,103 @@ def test_collect_splits_overflow_window(tmp_path: Path):
     assert result.new_videos == 2
     assert len(videos) == 2
     statuses = {(row.date_from, row.date_to): row.status for row in searches}
-    assert statuses[("2026-10-01", "2026-10-31")] == SEARCH_SPLIT
+    assert ("2026-10-01", "2026-10-31") not in statuses
     assert statuses[("2026-10-01", "2026-10-15")] == SEARCH_DONE
     assert statuses[("2026-10-16", "2026-10-31")] == SEARCH_DONE
+    assert ("婴儿", "2026-10-01", "2026-10-31") in searcher.probes
 
 
-def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
+def test_collect_merges_adjacent_windows_when_combined_range_fits(tmp_path: Path):
+    from lovely_utils.download.catalog import SEARCH_SPLIT, SearchRow
+
+    task = tmp_path / "婴儿"
+    save_catalog(
+        task,
+        [_hit_video("BV1aa"), _hit_video("BV1bb")],
+        [
+            SearchRow(
+                platform="bilibili",
+                keyword="婴儿",
+                date_from="2026-10-01",
+                date_to="2026-10-31",
+                status=SEARCH_SPLIT,
+                hit_count="1000",
+                new_count="0",
+            ),
+            SearchRow(
+                platform="bilibili",
+                keyword="婴儿",
+                date_from="2026-10-01",
+                date_to="2026-10-15",
+                status=SEARCH_DONE,
+                hit_count="1",
+                new_count="1",
+            ),
+            SearchRow(
+                platform="bilibili",
+                keyword="婴儿",
+                date_from="2026-10-16",
+                date_to="2026-10-31",
+                status=SEARCH_DONE,
+                hit_count="1",
+                new_count="1",
+            ),
+        ],
+    )
+    searcher = FakeSearcher(
+        {
+            ("婴儿", "2026-10-01", "2026-10-15"): SearchRangeResult(
+                hits=[_hit("BV1aa")],
+                num_results=1,
+            ),
+            ("婴儿", "2026-10-16", "2026-10-31"): SearchRangeResult(
+                hits=[_hit("BV1bb")],
+                num_results=1,
+            ),
+            ("婴儿", "2026-10-01", "2026-10-31"): SearchRangeResult(
+                hits=[],
+                num_results=2,
+            ),
+        }
+    )
+    collect_videos(
+        task,
+        ["婴儿"],
+        date(2026, 10, 1),
+        date(2026, 10, 31),
+        searcher,
+        today=date(2026, 11, 1),
+        **COLLECT_TEST_KWARGS,
+    )
+    _, searches = load_catalog(task)
+    assert [
+        (row.date_from, row.date_to, row.status, row.hit_count) for row in searches
+    ] == [
+        ("2026-10-01", "2026-10-31", SEARCH_DONE, "2"),
+    ]
+    assert ("婴儿", "2026-10-01", "2026-10-31") in searcher.probes
+
+
+def _hit_video(video_id: str):
     from lovely_utils.download.catalog import VideoRow
 
-    task = tmp_path / "婴儿.xlsx"
-    save_dir = tmp_path / "out"
-    saved = tmp_path / "clip.mp4"
-    saved.write_bytes(b"fake")
+    return VideoRow(
+        platform="bilibili",
+        video_id=video_id,
+        url=f"https://www.bilibili.com/video/{video_id}",
+        title="clip",
+        author="up",
+        tags="",
+        keywords="婴儿",
+        pubdate="2026-10-15 12:00:00",
+        duration="1:00",
+    )
+
+
+def test_download_task_videos_only_fetches_is_download_yes(tmp_path: Path):
+    from lovely_utils.download.catalog import VideoRow
+
+    task = tmp_path / "婴儿"
     videos = [
         VideoRow(
             platform="bilibili",
@@ -706,8 +997,7 @@ def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
             keywords="婴儿",
             pubdate="2026-10-15 12:00:00",
             duration="1:00",
-            play="1",
-            keep=KEEP_YES,
+            is_download=IS_DOWNLOAD_YES,
         ),
         VideoRow(
             platform="bilibili",
@@ -719,8 +1009,7 @@ def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
             keywords="婴儿",
             pubdate="2026-10-15 12:00:00",
             duration="1:00",
-            play="1",
-            keep=KEEP_NO,
+            is_download=IS_DOWNLOAD_NO,
         ),
         VideoRow(
             platform="bilibili",
@@ -732,7 +1021,6 @@ def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
             keywords="婴儿",
             pubdate="2026-10-15 12:00:00",
             duration="1:00",
-            play="1",
         ),
     ]
     save_catalog(task, videos, [])
@@ -742,32 +1030,164 @@ def test_download_from_table_only_fetches_keep_yes(tmp_path: Path):
         url, save_dir, quality="best", cookies=None, login=False, on_progress=None
     ):
         downloaded.append(url)
+        path = Path(save_dir) / "BV1yes.mp4"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fake-video")
         return DownloadResult(
             url=url,
             platform="bilibili",
-            path=saved,
+            path=path,
             title="yes",
             video_id="BV1yes",
         )
 
-    result = download_from_table(
-        task, save_dir, download=fake_download, download_delay=0
-    )
+    result = download_task_videos(task, download=fake_download, download_delay=0)
     loaded, _ = load_catalog(task)
     by_id = {row.video_id: row for row in loaded}
+    file_hash = sha256_file(video_file_for(task, by_id["BV1yes"].hash))
     assert downloaded == ["https://www.bilibili.com/video/BV1yes"]
     assert result.succeeded == 1
     assert result.skipped == 1
     assert result.pending_review == 1
-    assert by_id["BV1yes"].status == STATUS_DOWNLOADED
-    assert by_id["BV1yes"].path == str(saved)
-    assert by_id["BV1no"].status == STATUS_SKIPPED
-    assert by_id["BV1wait"].keep == "pending"
+    assert by_id["BV1yes"].has_download == HAS_DOWNLOAD_YES
+    assert by_id["BV1yes"].hash == file_hash
+    assert by_id["BV1yes"].path == f"videos/{file_hash}.mp4"
+    assert by_id["BV1yes"].quality == "best"
+    assert video_file_for(task, file_hash).read_bytes() == b"fake-video"
+    assert by_id["BV1no"].has_download == "0"
+    assert by_id["BV1wait"].is_download == ""
 
 
-def test_download_cli_exposes_collect_and_from_table():
+def test_download_task_videos_skips_existing_hash_file(tmp_path: Path):
+    from lovely_utils.download.catalog import VideoRow
+
+    task = tmp_path / "婴儿"
+    payload = b"already-there"
+    incoming = tmp_path / "seed.mp4"
+    incoming.write_bytes(payload)
+    file_hash = sha256_file(incoming)
+    videos = [
+        VideoRow(
+            platform="bilibili",
+            video_id="BV1yes",
+            url="https://www.bilibili.com/video/BV1yes",
+            title="yes",
+            author="up",
+            tags="",
+            keywords="婴儿",
+            pubdate="2026-10-15 12:00:00",
+            duration="1:00",
+            is_download=IS_DOWNLOAD_YES,
+            hash=file_hash,
+        )
+    ]
+    save_catalog(task, videos, [])
+    video_file_for(task, file_hash).parent.mkdir(parents=True, exist_ok=True)
+    video_file_for(task, file_hash).write_bytes(payload)
+    downloaded: list[str] = []
+
+    def fake_download(*args, **kwargs):
+        downloaded.append("called")
+        raise AssertionError("existing hashed video should not be downloaded")
+
+    result = download_task_videos(task, download=fake_download, download_delay=0)
+    loaded, _ = load_catalog(task)
+    assert downloaded == []
+    assert result.succeeded == 0
+    assert result.already_downloaded == 1
+    assert loaded[0].has_download == HAS_DOWNLOAD_YES
+
+
+def test_download_task_videos_reuses_identical_file(tmp_path: Path):
+    from lovely_utils.download.catalog import VideoRow
+
+    task = tmp_path / "婴儿"
+    videos = [
+        VideoRow(
+            platform="bilibili",
+            video_id=video_id,
+            url=f"https://www.bilibili.com/video/{video_id}",
+            title=video_id,
+            author="up",
+            tags="",
+            keywords="婴儿",
+            pubdate="2026-10-15 12:00:00",
+            duration="1:00",
+            is_download=IS_DOWNLOAD_YES,
+        )
+        for video_id in ("BV1aa", "BV1bb")
+    ]
+    save_catalog(task, videos, [])
+
+    def fake_download(
+        url, save_dir, quality="best", cookies=None, login=False, on_progress=None
+    ):
+        video_id = url.rsplit("/", 1)[-1]
+        path = Path(save_dir) / f"{video_id}.mp4"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"same-bytes")
+        return DownloadResult(
+            url=url,
+            platform="bilibili",
+            path=path,
+            title=video_id,
+            video_id=video_id,
+        )
+
+    result = download_task_videos(task, download=fake_download, download_delay=0)
+    loaded, _ = load_catalog(task)
+    hashes = {row.hash for row in loaded}
+    stored = list((task / "videos").glob("*.mp4"))
+    assert result.succeeded == 2
+    assert len(hashes) == 1
+    assert len(stored) == 1
+    assert all(row.has_download == HAS_DOWNLOAD_YES for row in loaded)
+    assert all(row.path == loaded[0].path for row in loaded)
+
+
+def test_has_download_follows_video_folder(tmp_path: Path):
+    from lovely_utils.download.catalog import VideoRow
+
+    task = tmp_path / "婴儿"
+    payload = b"clip-bytes"
+    seed = tmp_path / "seed.mp4"
+    seed.write_bytes(payload)
+    file_hash = sha256_file(seed)
+    save_catalog(
+        task,
+        [
+            VideoRow(
+                platform="bilibili",
+                video_id="BV1aa",
+                url="https://www.bilibili.com/video/BV1aa",
+                title="clip",
+                author="up",
+                tags="",
+                keywords="婴儿",
+                pubdate="2026-10-15 12:00:00",
+                duration="1:00",
+                is_download=IS_DOWNLOAD_YES,
+                hash=file_hash,
+            )
+        ],
+        [],
+    )
+    loaded, _ = load_catalog(task)
+    assert loaded[0].has_download == "0"
+    video_file_for(task, file_hash).parent.mkdir(parents=True, exist_ok=True)
+    video_file_for(task, file_hash).write_bytes(payload)
+    loaded, _ = load_catalog(task)
+    assert loaded[0].has_download == HAS_DOWNLOAD_YES
+    video_file_for(task, file_hash).unlink()
+    loaded, _ = load_catalog(task)
+    assert loaded[0].has_download == "0"
+
+
+def test_download_cli_exposes_collect_and_video():
     collect_help = runner.invoke(app, ["download", "collect", "--help"])
-    table_help = runner.invoke(app, ["download", "from-table", "--help"])
+    video_help = runner.invoke(app, ["download", "video", "--help"])
+    from_table_help = runner.invoke(app, ["download", "from-table", "--help"])
+    export_help = runner.invoke(app, ["download", "export", "--help"])
     assert collect_help.exit_code == 0
     assert "--keyword" in collect_help.stdout
     assert "--from" in collect_help.stdout
@@ -779,19 +1199,24 @@ def test_download_cli_exposes_collect_and_from_table():
     assert "--cover-delay" in covers_help.stdout
     assert "--cover-workers" in covers_help.stdout
     assert "--month" in covers_help.stdout
-    assert table_help.exit_code == 0
-    assert "--task" in table_help.stdout
-    assert "--download-delay" in table_help.stdout
+    assert video_help.exit_code == 0
+    assert "--task" in video_help.stdout
+    assert "--download-delay" in video_help.stdout
+    assert "--url" not in video_help.stdout
+    assert "--save-dir" not in video_help.stdout
+    assert "--quality" not in video_help.stdout
     review_help = runner.invoke(app, ["download", "review", "--help"])
-    export_help = runner.invoke(app, ["download", "export", "--help"])
+    app_help = runner.invoke(app, ["download", "app", "--help"])
     assert review_help.exit_code == 0
     assert "--task" in review_help.stdout
-    assert export_help.exit_code == 0
-    assert "--out" in export_help.stdout
+    assert app_help.exit_code == 0
+    assert "--task" in app_help.stdout
+    assert from_table_help.exit_code != 0
+    assert export_help.exit_code != 0
 
 
 def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
 
     class FakeBilibiliSearcher:
         platform = "bilibili"
@@ -834,11 +1259,18 @@ def test_collect_cli_writes_workbook(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         ],
     )
     assert result.exit_code == 0, result.stdout
+    from lovely_utils.download.store import load_collect_runs
+
     videos, searches = load_catalog(task)
+    runs = load_collect_runs(task)
     assert videos[0].video_id == "BV1aa"
     assert searches[0].keyword == "婴儿"
     assert searches[0].hit_count == "1"
-    assert "download review" in result.stdout
+    assert runs[0].platform == "bilibili"
+    assert runs[0].keywords == "婴儿"
+    assert runs[0].new_count == 1
+    assert runs[0].videos_total == 1
+    assert "download app" in result.stdout
 
 
 def test_backoff_seconds_caps_at_ten_minutes():
@@ -996,7 +1428,7 @@ def test_ensure_cover_file_reuses_cache(tmp_path: Path):
 def test_collect_writes_links_without_downloading_covers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     searcher = FakeSearcher(
         {("婴儿", "2026-10-15"): SearchRangeResult(hits=[_hit("BV1aa")])}
     )
@@ -1030,7 +1462,7 @@ def test_covers_command_downloads_cover_and_embeds_image(
 
     from lovely_utils.download.covers import cover_file_for, fill_task_covers
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     cover_dir = tmp_path / "婴儿" / "covers"
 
     def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
@@ -1075,7 +1507,6 @@ def _cover_video(video_id: str):
         keywords="婴儿",
         pubdate="2026-10-15 12:00:00",
         duration="1:23",
-        play="10",
         cover_url=f"https://example.com/{video_id}.jpg",
     )
 
@@ -1107,6 +1538,129 @@ def test_fill_task_covers_can_limit_to_one_month(
     assert not cover_file_for(tmp_path / "婴儿" / "covers", "BV1bb").is_file()
 
 
+def test_prepare_task_accepts_empty_and_existing_folders(tmp_path: Path):
+    from lovely_utils.download.task import prepare_task
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    prepared_empty = prepare_task(empty, create=True)
+    assert prepared_empty == empty
+    assert (empty / "catalog.sqlite").is_file()
+    assert (empty / "covers").is_dir()
+    assert (empty / "videos").is_dir()
+
+    prepared_again = prepare_task(empty, create=True)
+    assert prepared_again == empty
+
+    partial = tmp_path / "partial"
+    (partial / "covers").mkdir(parents=True)
+    (partial / "videos").mkdir()
+    prepare_task(partial, create=True)
+    assert (partial / "catalog.sqlite").is_file()
+
+    missing = tmp_path / "missing"
+    prepare_task(missing, create=True)
+    assert (missing / "catalog.sqlite").is_file()
+
+
+def test_prepare_task_rejects_unrelated_folder_and_file(tmp_path: Path):
+    from lovely_utils.download.task import prepare_task
+
+    messy = tmp_path / "messy"
+    messy.mkdir()
+    (messy / "notes.txt").write_text("nope", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty folder or an existing task folder"):
+        prepare_task(messy, create=True)
+
+    task_file = tmp_path / "not-a-folder"
+    task_file.write_text("nope", encoding="utf-8")
+    with pytest.raises(ValueError, match="Task must be a directory"):
+        prepare_task(task_file, create=True)
+
+
+def test_workbench_opens_empty_task_folder(tmp_path: Path):
+    import json
+    from urllib.request import urlopen
+
+    from lovely_utils.download.review import serve_review
+
+    task = tmp_path / "婴儿"
+    task.mkdir()
+    server = serve_review(task, port=0, open_browser=False, create=True)
+    try:
+        base = server.review_url.rstrip("/")
+        summary = json.loads(urlopen(f"{base}/api/summary").read())
+        listing = json.loads(urlopen(f"{base}/api/videos?is_download=pending").read())
+        searches = json.loads(urlopen(f"{base}/api/searches").read())
+        runs = json.loads(urlopen(f"{base}/api/collect-runs").read())
+        workbench = json.loads(urlopen(f"{base}/api/workbench").read())
+        page = urlopen(f"{base}/").read().decode("utf-8")
+        assert summary["videos_total"] == 0
+        assert listing["total"] == 0
+        assert searches["total"] == 0
+        assert runs["total"] == 0
+        assert workbench["task"] == str(task.resolve())
+        assert "检索" in page and "审核" in page
+        assert "检索记录" in page and "当前窗口" in page
+        assert "平台" in page and "B站" in page
+        assert "注意：B站检索结果不稳定" in page
+        assert "searchJobLog" in page and "reviewJobLog" in page
+        assert (task / "catalog.sqlite").is_file()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_workbench_lists_final_search_windows(tmp_path: Path):
+    import json
+    from urllib.request import urlopen
+
+    from lovely_utils.download.catalog import SEARCH_DONE, SEARCH_SPLIT, SearchRow
+    from lovely_utils.download.review import serve_review
+
+    task = tmp_path / "婴儿"
+    save_catalog(
+        task,
+        [_cover_video("BV1aa")],
+        [
+            SearchRow(
+                platform="bilibili",
+                keyword="婴儿",
+                date_from="2026-10-01",
+                date_to="2026-10-31",
+                status=SEARCH_SPLIT,
+                hit_count="1000",
+                new_count="0",
+            ),
+            SearchRow(
+                platform="bilibili",
+                keyword="婴儿",
+                date_from="2026-10-15",
+                date_to="2026-10-15",
+                status=SEARCH_DONE,
+                hit_count="1",
+                new_count="1",
+            ),
+        ],
+    )
+    server = serve_review(task, port=0, open_browser=False)
+    try:
+        base = server.review_url.rstrip("/")
+        searches = json.loads(urlopen(f"{base}/api/searches").read())
+        assert searches["total"] == 1
+        assert searches["items"][0]["platform"] == "bilibili"
+        assert searches["items"][0]["platform_label"] == "B站"
+        assert searches["items"][0]["date_from"] == "2026-10-15"
+        assert searches["items"][0]["status_label"] == "完成"
+        assert searches["items"][0]["hit_count"] == "1"
+        assert searches["items"][0]["stored_count"] == 1
+        assert searches["hit_total"] == 1
+        assert searches["stored_total"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_prepare_task_does_not_copy_legacy_covers(tmp_path: Path):
     from lovely_utils.download.task import prepare_task
 
@@ -1124,7 +1678,7 @@ def test_fill_task_covers_writes_workbook_once(
 ):
     from lovely_utils.download.covers import cover_file_for, fill_task_covers
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     videos = [_cover_video("BV1aa"), _cover_video("BV1bb")]
     save_catalog(task, videos, [])
     save_calls = {"count": 0}
@@ -1160,7 +1714,7 @@ def test_fill_task_covers_downloads_in_parallel(
 
     from lovely_utils.download.covers import cover_file_for, fill_task_covers
 
-    task = tmp_path / "婴儿.xlsx"
+    task = tmp_path / "婴儿"
     videos = [_cover_video("BV1aa"), _cover_video("BV1bb")]
     save_catalog(task, videos, [])
     active = {"count": 0, "max": 0}
@@ -1184,38 +1738,7 @@ def test_fill_task_covers_downloads_in_parallel(
     assert active["max"] == 2
 
 
-def test_store_imports_legacy_workbook(tmp_path: Path):
-    from lovely_utils.download.catalog import VideoRow
-
-    task = tmp_path / "婴儿.xlsx"
-    save_workbook_catalog(
-        task,
-        [
-            VideoRow(
-                platform="bilibili",
-                video_id="BV1aa",
-                url="https://www.bilibili.com/video/BV1aa",
-                title="clip",
-                author="up",
-                tags="",
-                keywords="婴儿",
-                pubdate="2026-10-15 12:00:00",
-                duration="1:00",
-                play="1",
-                keep=KEEP_YES,
-                relevance="5",
-            )
-        ],
-        [],
-    )
-    videos, _ = load_catalog(task)
-    assert (tmp_path / "婴儿" / "catalog.sqlite").is_file()
-    assert videos[0].video_id == "BV1aa"
-    assert videos[0].keep == KEEP_YES
-    assert videos[0].relevance == "5"
-
-
-def test_review_server_updates_keep(tmp_path: Path):
+def test_review_server_updates_is_download(tmp_path: Path):
     import json
     from urllib.parse import quote
     from urllib.request import Request, urlopen
@@ -1234,18 +1757,20 @@ def test_review_server_updates_keep(tmp_path: Path):
     server = serve_review(task, port=0, open_browser=False)
     try:
         base = server.review_url.rstrip("/")
-        listing = json.loads(urlopen(f"{base}/api/videos?keep=pending").read())
+        listing = json.loads(urlopen(f"{base}/api/videos?is_download=pending").read())
         assert listing["total"] == 1
         month_listing = json.loads(
-            urlopen(f"{base}/api/videos?keep=pending&month=2026-10").read()
+            urlopen(f"{base}/api/videos?is_download=pending&month=2026-10").read()
         )
         assert month_listing["total"] == 1
         other_month = json.loads(
-            urlopen(f"{base}/api/videos?keep=pending&month=2026-09").read()
+            urlopen(f"{base}/api/videos?is_download=pending&month=2026-09").read()
         )
         assert other_month["total"] == 0
         keyword_listing = json.loads(
-            urlopen(f"{base}/api/videos?keep=pending&keyword={quote('婴儿')}").read()
+            urlopen(
+                f"{base}/api/videos?is_download=pending&keyword={quote('婴儿')}"
+            ).read()
         )
         assert keyword_listing["total"] == 1
         filters = json.loads(urlopen(f"{base}/api/filters").read())
@@ -1254,14 +1779,85 @@ def test_review_server_updates_keep(tmp_path: Path):
         assert filters["default_month"] == "2026-10"
         request = Request(
             f"{base}/api/review",
-            data=json.dumps({"video_id": "BV1aa", "keep": "yes"}).encode(),
+            data=json.dumps({"video_id": "BV1aa", "is_download": "1"}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         updated = json.loads(urlopen(request).read())
-        assert updated["keep"] == "yes"
+        assert updated["is_download"] == "1"
         loaded, _ = load_catalog(task)
-        assert loaded[0].keep == KEEP_YES
+        assert loaded[0].is_download == IS_DOWNLOAD_YES
+        page = urlopen(f"{base}/").read().decode("utf-8")
+        assert "系列下载工作台" in page
+        workbench = json.loads(urlopen(f"{base}/api/workbench").read())
+        assert workbench["job"]["status"] == "idle"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_workbench_runs_one_job_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    import json
+    import time
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from lovely_utils.download.covers import CoverFillResult
+    from lovely_utils.download.review import serve_review
+
+    task = tmp_path / "婴儿"
+    save_catalog(task, [_cover_video("BV1aa")], [])
+    started = {"count": 0}
+
+    def fake_fill(task_path, delay=0, workers=1, month="", on_status=None, **kwargs):
+        started["count"] += 1
+        if on_status is not None:
+            on_status("filling covers")
+        time.sleep(0.3)
+        return CoverFillResult(task_path=Path(task_path), filled=1)
+
+    monkeypatch.setattr("lovely_utils.download.jobs.fill_task_covers", fake_fill)
+    server = serve_review(task, port=0, open_browser=False)
+    try:
+        base = server.review_url.rstrip("/")
+        request = Request(
+            f"{base}/api/jobs/covers",
+            data=json.dumps({"month": "2026-10"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        started_job = json.loads(urlopen(request).read())
+        assert started_job["status"] == "running"
+        try:
+            urlopen(request)
+        except HTTPError as exc:
+            assert exc.code == 409
+        else:
+            raise AssertionError("second job should be rejected")
+        review_request = Request(
+            f"{base}/api/review",
+            data=json.dumps({"video_id": "BV1aa", "is_download": "1"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urlopen(review_request)
+        except HTTPError as exc:
+            assert exc.code == 409
+        else:
+            raise AssertionError("review should wait for the running job")
+        deadline = time.time() + 3
+        snapshot = started_job
+        while time.time() < deadline:
+            snapshot = json.loads(urlopen(f"{base}/api/job").read())
+            if snapshot["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert snapshot["status"] == "done"
+        assert started["count"] == 1
+        assert any("covers done" in message for message in snapshot["logs"])
     finally:
         server.shutdown()
         server.server_close()

@@ -7,7 +7,6 @@ from lovely_utils.cli import app
 from lovely_utils.download.bilibili.downloader import format_for_quality
 from lovely_utils.download.bilibili.urls import bilibili_page_index, is_bilibili_url
 from lovely_utils.download.dispatcher import download_video, resolve_downloader
-from lovely_utils.download.inputs import collect_download_urls, read_url_file
 
 runner = CliRunner()
 
@@ -72,24 +71,6 @@ def test_download_video_rejects_unknown_quality(tmp_path: Path):
             tmp_path,
             quality="8k",  # type: ignore[arg-type]
         )
-
-
-def test_download_cli_rejects_unknown_quality(tmp_path: Path):
-    result = runner.invoke(
-        app,
-        [
-            "download",
-            "video",
-            "--url",
-            "https://www.bilibili.com/video/BV1v841147Cb",
-            "--save-dir",
-            str(tmp_path),
-            "--quality",
-            "8k",
-        ],
-    )
-    assert result.exit_code == 1
-    assert "quality must be one of" in result.stdout
 
 
 def test_download_video_uses_bilibili_adapter(
@@ -215,113 +196,11 @@ def test_download_cli_exposes_login_option():
     assert result.exit_code == 0
     assert "--login" in result.stdout
     assert "--no-login" in result.stdout
-    assert "--url-file" in result.stdout
+    assert "--task" in result.stdout
+    assert "--url-file" not in result.stdout
 
 
-def test_read_url_file_skips_comments_and_blank_lines(tmp_path: Path):
-    url_file = tmp_path / "urls.txt"
-    url_file.write_text(
-        "\n".join(
-            [
-                "# playlist",
-                "",
-                "  https://www.bilibili.com/video/BV1v841147Cb  ",
-                "https://www.bilibili.com/video/BVxxxx",
-                "# trailing comment",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    assert read_url_file(url_file) == [
-        "https://www.bilibili.com/video/BV1v841147Cb",
-        "https://www.bilibili.com/video/BVxxxx",
-    ]
-
-
-def test_collect_download_urls_merges_and_deduplicates(tmp_path: Path):
-    url_file = tmp_path / "urls.txt"
-    url_file.write_text(
-        "https://www.bilibili.com/video/BVxxxx\n"
-        "https://www.bilibili.com/video/BV1v841147Cb\n",
-        encoding="utf-8",
-    )
-    urls = collect_download_urls(
-        [
-            "https://www.bilibili.com/video/BV1v841147Cb",
-            "https://www.bilibili.com/video/BV1v841147Cb",
-        ],
-        [url_file],
-    )
-    assert urls == [
-        "https://www.bilibili.com/video/BV1v841147Cb",
-        "https://www.bilibili.com/video/BVxxxx",
-    ]
-
-
-def test_collect_download_urls_requires_at_least_one_url():
-    with pytest.raises(FileNotFoundError, match="No download URLs found"):
-        collect_download_urls([], [])
-
-
-def test_download_cli_reads_url_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    saved = tmp_path / "clip.mp4"
-    saved.write_bytes(b"fake")
-    url_file = tmp_path / "urls.txt"
-    url_file.write_text(
-        "# two videos\n"
-        "https://www.bilibili.com/video/BV1v841147Cb\n"
-        "https://www.bilibili.com/video/BVxxxx\n",
-        encoding="utf-8",
-    )
-    downloaded: list[str] = []
-
-    def fake_download(
-        url,
-        save_dir,
-        quality="best",
-        cookies=None,
-        login=False,
-        on_progress=None,
-        on_status=None,
-    ):
-        from lovely_utils.download.models import DownloadResult
-
-        downloaded.append(url)
-        return DownloadResult(
-            url=url,
-            platform="bilibili",
-            path=saved,
-            title="clip",
-            video_id="BV1v841147Cb",
-        )
-
-    monkeypatch.setattr("lovely_utils.download.cli.download_video", fake_download)
-    result = runner.invoke(
-        app,
-        [
-            "download",
-            "video",
-            "--url-file",
-            str(url_file),
-            "--save-dir",
-            str(tmp_path / "out"),
-            "--download-delay",
-            "0",
-        ],
-    )
-    assert result.exit_code == 0
-    assert downloaded == [
-        "https://www.bilibili.com/video/BV1v841147Cb",
-        "https://www.bilibili.com/video/BVxxxx",
-    ]
-    assert "done: 2 succeeded, 0 failed" in result.stdout
-
-
-def test_download_cli_requires_url_or_url_file(tmp_path: Path):
-    result = runner.invoke(
-        app,
-        ["download", "video", "--save-dir", str(tmp_path)],
-    )
-    assert result.exit_code == 1
-    assert "No download URLs found" in result.stdout
+def test_download_cli_requires_task():
+    result = runner.invoke(app, ["download", "video"])
+    assert result.exit_code != 0
+    assert "--task" in result.output

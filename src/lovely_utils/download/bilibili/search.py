@@ -39,6 +39,7 @@ SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
 HOME_URL = "https://www.bilibili.com/"
 SEARCH_HOME_URL = "https://search.bilibili.com/"
 SEARCH_REFERER = "https://search.bilibili.com/"
+DATE_FILTER_RETRY_LIMIT = 5
 _DOCUMENT_URLS = {HOME_URL, SEARCH_HOME_URL}
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -64,7 +65,6 @@ def parse_search_hit(item: dict, begin: int, end: int) -> SearchHit | None:
         return None
     if pub_ts < begin or pub_ts > end:
         return None
-    play = item.get("play")
     return SearchHit(
         platform="bilibili",
         video_id=video_id,
@@ -74,9 +74,23 @@ def parse_search_hit(item: dict, begin: int, end: int) -> SearchHit | None:
         tags=clean_search_text(str(item.get("tag") or "")),
         pubdate=format_pubdate(pub_ts) if pub_ts else "",
         duration=str(item.get("duration") or "").strip(),
-        play="" if play is None else str(play),
         cover_url=normalize_cover_url(str(item.get("pic") or "")),
     )
+
+
+def page_has_out_of_range(payload: dict, begin: int, end: int) -> bool:
+    """Return True when a search page contains publish times outside the window."""
+    results = (payload.get("data") or {}).get("result") or []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pub_ts = int(item.get("pubdate") or 0)
+        except (TypeError, ValueError):
+            return True
+        if pub_ts < begin or pub_ts > end:
+            return True
+    return False
 
 
 class BilibiliSearcher:
@@ -103,6 +117,9 @@ class BilibiliSearcher:
     ) -> SearchRangeResult:
         """Return the current Bilibili result count for one date window.
 
+        A first page with publish times outside the window is retried. If the
+        date filter is still ignored after those retries, the probe fails.
+
         Raises:
             RuntimeError: The search request failed with a non-retryable error.
             FileNotFoundError: A cookies path was given but the file is missing.
@@ -122,9 +139,11 @@ class BilibiliSearcher:
         """Return Bilibili videos published in ``date_from``..``date_to``.
 
         Search uses Bilibili's default comprehensive ranking. The first page
-        is used to detect the 1000-result cap. Multi-day windows that overflow
-        are returned without further paging so the caller can split the range.
-        Retryable blocks wait and retry the current page.
+        is used to detect the 1000-result cap. A page whose publish times fall
+        outside the window is treated as a failed date filter and retried.
+        Multi-day windows that overflow after a valid page are returned without
+        further paging so the caller can split the range. Retryable blocks wait
+        and retry the current page.
 
         Raises:
             RuntimeError: The search request failed with a non-retryable error.
@@ -165,7 +184,7 @@ class BilibiliSearcher:
                 break
             page += 1
             sleep_seconds(self.page_delay, self.sleeper)
-            payload = self._search_page(cleaned, begin, end, page)
+            payload = self._filtered_search_page(cleaned, begin, end, page)
 
         return SearchRangeResult(
             hits=hits,
@@ -184,12 +203,38 @@ class BilibiliSearcher:
             raise ValueError(f"Start date {date_from} is after end date {date_to}")
         begin, end = range_bounds(date_from, date_to)
         self._ensure_opener()
-        first = self._search_page(cleaned, begin, end, 1)
+        first = self._filtered_search_page(cleaned, begin, end, 1)
+        if page_has_out_of_range(first, begin, end):
+            raise RuntimeError(
+                "Bilibili search ignored the date filter for "
+                f"{cleaned} {date_from.isoformat()}..{date_to.isoformat()}"
+            )
         data = first.get("data") or {}
         num_results = int(data.get("numResults") or 0)
         num_pages = int(data.get("numPages") or 1)
         overflow = num_results >= SEARCH_RESULT_CAP or num_pages >= SEARCH_PAGE_CAP
         return cleaned, first, num_results, overflow
+
+    def _filtered_search_page(
+        self, keyword: str, begin: int, end: int, page: int
+    ) -> dict:
+        """Fetch one page and retry when Bilibili ignores the date window."""
+        payload = self._search_page(keyword, begin, end, page)
+        attempt = 0
+        while page_has_out_of_range(payload, begin, end):
+            if attempt >= DATE_FILTER_RETRY_LIMIT:
+                return payload
+            attempt += 1
+            wait_for_retry(
+                attempt,
+                f"{keyword} page {page}",
+                self.on_status,
+                self.sleeper,
+                rate_limited=False,
+                reason="date filter ignored",
+            )
+            payload = self._search_page(keyword, begin, end, page)
+        return payload
 
     def _ensure_opener(self):
         if self._opener is not None:

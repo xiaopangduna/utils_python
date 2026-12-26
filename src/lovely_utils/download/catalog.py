@@ -15,16 +15,17 @@ VIDEO_FIELDS = (
     "url",
     "cover",
     "relevance",
-    "keep",
-    "status",
+    "is_download",
+    "has_download",
     "title",
     "author",
     "tags",
     "keywords",
     "pubdate",
     "duration",
-    "play",
+    "hash",
     "path",
+    "quality",
     "error",
     "first_seen_at",
     "downloaded_at",
@@ -45,21 +46,19 @@ SEARCH_FIELDS = (
 )
 SEARCH_ORDER_TOTALRANK = "totalrank"
 
-KEEP_PENDING = "pending"
-KEEP_YES = "yes"
-KEEP_NO = "no"
-KEEP_VALUES = frozenset({KEEP_PENDING, KEEP_YES, KEEP_NO})
+IS_DOWNLOAD_PENDING = ""
+IS_DOWNLOAD_YES = "1"
+IS_DOWNLOAD_NO = "0"
+IS_DOWNLOAD_VALUES = frozenset({IS_DOWNLOAD_PENDING, IS_DOWNLOAD_YES, IS_DOWNLOAD_NO})
+
+HAS_DOWNLOAD_NO = "0"
+HAS_DOWNLOAD_YES = "1"
 
 RELEVANCE_MIN = 1
 RELEVANCE_MAX = 5
 RELEVANCE_VALUES = tuple(
     str(score) for score in range(RELEVANCE_MIN, RELEVANCE_MAX + 1)
 )
-
-STATUS_PENDING = "pending"
-STATUS_DOWNLOADED = "downloaded"
-STATUS_FAILED = "failed"
-STATUS_SKIPPED = "skipped"
 
 SEARCH_DONE = "done"
 SEARCH_PARTIAL = "partial"
@@ -72,11 +71,12 @@ SEARCH_COVER_STATUSES = frozenset({SEARCH_DONE, SEARCH_TRUNCATED, SEARCH_PARTIAL
 SUPPORTED_COLLECT_PLATFORMS = frozenset({"bilibili"})
 SEARCH_RESULT_CAP = 1000
 SEARCH_PAGE_CAP = 50
+LOCKED_DOWNLOAD_QUALITY = "best"
 
 
 @dataclass
 class VideoRow:
-    """One collected video in the series workbook."""
+    """One collected video in the series catalog."""
 
     platform: str
     video_id: str
@@ -87,13 +87,14 @@ class VideoRow:
     keywords: str
     pubdate: str
     duration: str
-    play: str
     cover: str = ""
     cover_url: str = ""
     relevance: str = ""
-    keep: str = KEEP_PENDING
-    status: str = STATUS_PENDING
+    is_download: str = IS_DOWNLOAD_PENDING
+    has_download: str = HAS_DOWNLOAD_NO
+    hash: str = ""
     path: str = ""
+    quality: str = ""
     error: str = ""
     first_seen_at: str = ""
     downloaded_at: str = ""
@@ -126,6 +127,33 @@ class SearchRow:
         return (self.platform, self.keyword, self.date_from, self.date_to)
 
 
+COLLECT_RUN_RUNNING = "running"
+COLLECT_RUN_DONE = "done"
+COLLECT_RUN_FAILED = "failed"
+
+
+@dataclass
+class CollectRunRow:
+    """One collect invocation recorded for the workbench history."""
+
+    id: int = 0
+    started_at: str = ""
+    finished_at: str = ""
+    platform: str = "bilibili"
+    keywords: str = ""
+    date_from: str = ""
+    date_to: str = ""
+    status: str = COLLECT_RUN_RUNNING
+    new_count: int = 0
+    videos_total: int = 0
+    searched: int = 0
+    skipped: int = 0
+    split: int = 0
+    truncated: int = 0
+    failed: int = 0
+    error: str = ""
+
+
 @dataclass
 class SearchHit:
     """One video returned by a platform search."""
@@ -138,7 +166,6 @@ class SearchHit:
     tags: str
     pubdate: str
     duration: str
-    play: str
     cover_url: str = ""
 
 
@@ -391,21 +418,33 @@ def merge_keywords(existing: str, incoming: str) -> str:
     return ",".join(merged)
 
 
-def normalize_keep(value: str) -> str:
-    """Return a lowercase keep value, defaulting empty cells to pending."""
+def normalize_is_download(value: str) -> str:
+    """Return a canonical is_download value.
+
+    Empty and ``pending`` mean unreviewed. ``1`` / ``yes`` mean download.
+    ``0`` / ``no`` mean skip.
+    """
     cleaned = value.strip().lower()
-    return cleaned or KEEP_PENDING
+    if cleaned in {"", "pending"}:
+        return IS_DOWNLOAD_PENDING
+    if cleaned in {IS_DOWNLOAD_YES, "yes", "true"}:
+        return IS_DOWNLOAD_YES
+    if cleaned in {IS_DOWNLOAD_NO, "no", "false"}:
+        return IS_DOWNLOAD_NO
+    return cleaned
+
+
+def normalize_has_download(value: str) -> str:
+    """Return ``1`` when a video file is present, otherwise ``0``."""
+    cleaned = value.strip().lower()
+    if cleaned in {HAS_DOWNLOAD_YES, "yes", "true", "downloaded"}:
+        return HAS_DOWNLOAD_YES
+    return HAS_DOWNLOAD_NO
 
 
 def normalize_relevance(value: str) -> str:
     """Return a stripped relevance score, or empty when the cell is blank."""
     return value.strip()
-
-
-def normalize_status(value: str) -> str:
-    """Return a lowercase status value, defaulting empty cells to pending."""
-    cleaned = value.strip().lower()
-    return cleaned or STATUS_PENDING
 
 
 def video_from_hit(hit: SearchHit, keyword: str, seen_at: str) -> VideoRow:
@@ -420,11 +459,10 @@ def video_from_hit(hit: SearchHit, keyword: str, seen_at: str) -> VideoRow:
         keywords=keyword,
         pubdate=hit.pubdate,
         duration=hit.duration,
-        play=hit.play,
         cover_url=hit.cover_url,
         relevance="",
-        keep=KEEP_PENDING,
-        status=STATUS_PENDING,
+        is_download=IS_DOWNLOAD_PENDING,
+        has_download=HAS_DOWNLOAD_NO,
         first_seen_at=seen_at,
     )
 
@@ -437,10 +475,9 @@ def merge_video(existing: VideoRow, hit: SearchHit, keyword: str) -> VideoRow:
     existing.keywords = merge_keywords(existing.keywords, keyword)
     existing.pubdate = hit.pubdate or existing.pubdate
     existing.duration = hit.duration or existing.duration
-    existing.play = hit.play or existing.play
     existing.url = hit.url or existing.url
     existing.cover_url = hit.cover_url or existing.cover_url
     existing.relevance = normalize_relevance(existing.relevance)
-    existing.keep = normalize_keep(existing.keep)
-    existing.status = normalize_status(existing.status)
+    existing.is_download = normalize_is_download(existing.is_download)
+    existing.has_download = normalize_has_download(existing.has_download)
     return existing

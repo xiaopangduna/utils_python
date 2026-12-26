@@ -98,7 +98,7 @@ class BilibiliDownloader:
 
         options: dict = {
             "format": format_for_quality(request.quality),
-            "outtmpl": str(save_dir / "%(title)s [%(id)s].%(ext)s"),
+            "outtmpl": str(save_dir / "%(id)s.%(ext)s"),
             "merge_output_format": "mp4",
             "noplaylist": True,
             "noprogress": True,

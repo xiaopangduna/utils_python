@@ -1,4 +1,4 @@
-"""Resolve series task directories and import legacy Excel catalogs."""
+"""Resolve series task directories."""
 
 from __future__ import annotations
 
@@ -6,14 +6,32 @@ from pathlib import Path
 
 CATALOG_NAME = "catalog.sqlite"
 COVERS_DIRNAME = "covers"
-LEGACY_COVERS_SUFFIX = ".covers"
+VIDEOS_DIRNAME = "videos"
+INCOMING_DIRNAME = ".incoming"
+LOGIN_QR_NAME = "login-qr.png"
+_INITIALIZABLE_TASK_ENTRIES = frozenset(
+    {
+        COVERS_DIRNAME,
+        VIDEOS_DIRNAME,
+        LOGIN_QR_NAME,
+        f"{CATALOG_NAME}-wal",
+        f"{CATALOG_NAME}-shm",
+    }
+)
 
 
 def resolve_task_dir(task_path: Path) -> Path:
-    """Return the task directory for a workbook, sqlite file, or folder."""
+    """Return the task directory.
+
+    Raises:
+        ValueError: ``task_path`` is an existing file, or looks like a
+            workbook or sqlite file.
+    """
     path = task_path.expanduser()
     if path.suffix.lower() in {".xlsx", ".sqlite"}:
-        return path.with_suffix("")
+        raise ValueError(f"Task must be a directory: {task_path}")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"Task must be a directory: {task_path}")
     return path
 
 
@@ -27,67 +45,79 @@ def cover_dir_for(task_path: Path) -> Path:
     return resolve_task_dir(task_path) / COVERS_DIRNAME
 
 
-def legacy_workbook_path(task_path: Path) -> Path:
-    """Return the legacy Excel path that sits beside the task directory."""
-    return resolve_task_dir(task_path).with_suffix(".xlsx")
+def video_dir_for(task_path: Path) -> Path:
+    """Return the downloaded-video directory for a series task."""
+    return resolve_task_dir(task_path) / VIDEOS_DIRNAME
 
 
-def legacy_cover_dir(task_path: Path) -> Path:
-    """Return the legacy ``{task}.covers`` directory beside the workbook."""
+def incoming_dir_for(task_path: Path) -> Path:
+    """Return the temporary download directory for a series task."""
+    return video_dir_for(task_path) / INCOMING_DIRNAME
+
+
+def video_file_for(task_path: Path, file_hash: str) -> Path:
+    """Return the hashed video path ``videos/{hash}.mp4``."""
+    return video_dir_for(task_path) / f"{file_hash}.mp4"
+
+
+def relative_video_path(file_hash: str) -> str:
+    """Return the catalog path stored for a hashed video file."""
+    return f"{VIDEOS_DIRNAME}/{file_hash}.mp4"
+
+
+def ensure_task_dirs(task_path: Path) -> Path:
+    """Create the task directory, covers folder, and videos folder."""
     task_dir = resolve_task_dir(task_path)
-    return task_dir.with_name(f"{task_dir.name}{LEGACY_COVERS_SUFFIX}")
+    task_dir.mkdir(parents=True, exist_ok=True)
+    cover_dir_for(task_dir).mkdir(parents=True, exist_ok=True)
+    video_dir_for(task_dir).mkdir(parents=True, exist_ok=True)
+    incoming_dir_for(task_dir).mkdir(parents=True, exist_ok=True)
+    return task_dir
+
+
+def can_initialize_task_dir(task_path: Path) -> bool:
+    """Return True when ``task_path`` can be opened as a new task folder."""
+    task_dir = resolve_task_dir(task_path)
+    if not task_dir.exists():
+        return True
+    if not task_dir.is_dir():
+        return False
+    names = {child.name for child in task_dir.iterdir()}
+    if not names:
+        return True
+    return CATALOG_NAME not in names and names <= _INITIALIZABLE_TASK_ENTRIES
 
 
 def prepare_task(task_path: Path, *, create: bool = False) -> Path:
-    """Ensure the task directory exists and import a legacy workbook if needed.
+    """Ensure the task directory and catalog exist.
+
+    ``create=True`` accepts a missing path, an empty folder, a folder that
+    only has task subdirectories, or an existing task folder with
+    ``catalog.sqlite``. Other non-empty folders are rejected.
 
     Raises:
-        ValueError: The task is missing and ``create`` is false.
+        ValueError: The path is not a usable task folder, the catalog schema
+            is outdated, or the task is missing and ``create`` is false.
     """
     task_dir = resolve_task_dir(task_path)
     db_path = catalog_db_path(task_dir)
     if db_path.is_file():
-        _import_legacy_covers(task_dir)
-        return task_dir
+        ensure_task_dirs(task_dir)
+        from .store import validate_catalog
 
-    workbook_path = _existing_workbook(task_path, task_dir)
-    if workbook_path is not None:
-        task_dir.mkdir(parents=True, exist_ok=True)
-        from .store import save_catalog
-        from .workbook import load_catalog as load_workbook_catalog
-
-        videos, searches = load_workbook_catalog(workbook_path)
-        save_catalog(task_dir, videos, searches)
-        _import_legacy_covers(task_dir)
+        validate_catalog(task_dir)
         return task_dir
 
     if create:
-        task_dir.mkdir(parents=True, exist_ok=True)
+        if not can_initialize_task_dir(task_dir):
+            raise ValueError(
+                "Task must be an empty folder or an existing task folder "
+                f"with {CATALOG_NAME}: {task_path}"
+            )
+        ensure_task_dirs(task_dir)
         from .store import init_catalog
 
         init_catalog(task_dir)
         return task_dir
 
     raise ValueError(f"Catalog task does not exist: {task_path}")
-
-
-def _existing_workbook(task_path: Path, task_dir: Path) -> Path | None:
-    candidates = []
-    expanded = task_path.expanduser()
-    if expanded.suffix.lower() == ".xlsx":
-        candidates.append(expanded)
-    candidates.append(legacy_workbook_path(task_dir))
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _import_legacy_covers(task_dir: Path) -> None:
-    """Create the task cover directory without copying bulky legacy files.
-
-    Review covers are downloaded again at the chosen CDN size. Copying the old
-    ``{task}.covers`` originals would restore several gigabytes of images.
-    """
-    destination = task_dir / COVERS_DIRNAME
-    destination.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""Local cover-review server for a series catalog."""
+"""Local workbench for collecting, reviewing, and downloading series videos."""
 
 from __future__ import annotations
 
@@ -9,25 +9,68 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .catalog import SEARCH_SPLIT
 from .covers import cover_file_for
-from .store import catalog_summary, load_catalog, update_video_review
-from .task import cover_dir_for, prepare_task
+from .jobs import JobBusyError, JobRunner, session_status
+from .store import (
+    catalog_summary,
+    fail_interrupted_collect_runs,
+    load_catalog,
+    load_collect_runs,
+    update_video_review,
+)
+from .task import cover_dir_for, prepare_task, resolve_task_dir
+
+SEARCH_STATUS_LABELS = {
+    "done": "完成",
+    "partial": "未完成",
+    "truncated": "截断",
+    "failed": "失败",
+}
+COLLECT_RUN_STATUS_LABELS = {
+    "running": "进行中",
+    "done": "完成",
+    "failed": "失败",
+}
+PLATFORM_LABELS = {
+    "bilibili": "B站",
+}
 
 REVIEW_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>封面审核</title>
+  <title>系列下载工作台</title>
   <style>
     :root { color-scheme: dark; }
     body { margin: 0; font-family: sans-serif; background: #111; color: #eee; }
-    header { position: sticky; top: 0; background: #1b1b1b; padding: 12px 16px;
+    .chrome { position: sticky; top: 0; z-index: 2; background: #1b1b1b; }
+    header, .view-bar { background: #1b1b1b; padding: 12px 16px;
              display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
              border-bottom: 1px solid #333; }
+    @media (max-width: 800px) {
+      .chrome { position: static; }
+    }
     header strong { font-size: 18px; }
     input, select, button { background: #222; color: #eee; border: 1px solid #444;
                             border-radius: 6px; padding: 6px 8px; }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button.tab.active { border-color: #4ea1ff; color: #d7ebff; }
+    .panel { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .job-log { width: min(720px, 100%); height: 92px; overflow: auto; background: #161616;
+              border: 1px solid #333; border-radius: 6px; padding: 8px; color: #bbb;
+              font-size: 12px; white-space: pre-wrap; }
+    #searchLogBar { width: 100%; }
+    #searchLogBar > div { width: 100%; }
+    #searchJobLog { width: 100%; min-height: 180px; height: 240px; max-height: 60vh;
+                    resize: vertical; }
+    .notice { margin: 12px 16px 0; padding: 10px 12px; border: 1px solid #5a4a22;
+              background: #241e12; color: #e6d3a3; font-size: 13px; line-height: 1.5;
+              border-radius: 6px; }
+    #qrBox { display: none; align-items: center; gap: 8px; }
+    #qrBox img { width: 120px; height: 120px; background: #fff; }
     #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
             gap: 12px; padding: 16px; }
     .card { background: #1c1c1c; border: 2px solid #333; border-radius: 10px;
@@ -40,49 +83,242 @@ REVIEW_PAGE = """<!DOCTYPE html>
     .title { font-size: 14px; line-height: 1.35; height: 2.7em; overflow: hidden; }
     .sub { color: #aaa; font-size: 12px; margin-top: 4px; }
     .help { color: #aaa; font-size: 12px; }
-    #empty { padding: 40px; text-align: center; color: #aaa; }
+    #empty, #searchEmpty, #runEmpty { padding: 40px; text-align: center; color: #aaa; }
+    #searchJobStatus, #reviewJobStatus { color: #8cbcff; }
+    #searchView { overflow-x: auto; }
+    .table-title { margin: 16px 16px 0; color: #ccc; font-size: 14px; font-weight: 500; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 8px 16px; border-bottom: 1px solid #2a2a2a; text-align: left; }
+    th, td:nth-child(n+2) { white-space: nowrap; }
+    th { color: #aaa; font-weight: 500; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    tfoot td { color: #ccc; }
   </style>
 </head>
 <body>
+  <div class="chrome">
   <header>
-    <strong>封面审核</strong>
+    <strong>系列下载工作台</strong>
+    <span id="taskName"></span>
     <span id="summary"></span>
-    <select id="keepFilter">
-      <option value="pending">待审核</option>
-      <option value="yes">已保留</option>
-      <option value="no">已排除</option>
-      <option value="">全部</option>
-    </select>
-    <select id="monthFilter"><option value="">全部月份</option></select>
-    <select id="keywordFilter"><option value="">全部关键词</option></select>
-    <select id="cardSize">
-      <option value="240">小卡片</option>
-      <option value="320" selected>中卡片</option>
-      <option value="420">大卡片</option>
-    </select>
-    <input id="query" placeholder="搜索标题 / BV号 / 作者">
-    <a href="/compare" style="color:#8cbcff">尺寸对照</a>
-    <button id="prevPage">上一页</button>
-    <button id="nextPage">下一页</button>
-    <span class="help">Y 保留 · N 排除 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
+    <span id="loginState" class="help"></span>
+    <button id="tabSearch" class="tab" type="button">检索</button>
+    <button id="tabReview" class="tab" type="button">审核</button>
   </header>
-  <div id="grid"></div>
-  <div id="empty" hidden>没有符合条件的视频</div>
+  </div>
+  <section id="searchView">
+    <div class="view-bar">
+      <span class="help">平台</span>
+      <span id="collectPlatform">B站</span>
+      <input id="collectKeywords" placeholder="关键词，逗号分隔" size="22">
+      <input id="collectFrom" type="date">
+      <input id="collectTo" type="date">
+      <button id="collectBtn">收集</button>
+    </div>
+    <div class="notice">
+      注意：B站检索结果不稳定。同一日期窗口的接口条数可能前后变化，也可能误报接近 1000 条；日期过滤偶尔会漏出窗口外的视频。接口条数是最近一次探测值，入库条数是本地已保存数量，两者不必相等。再次收集仍可能补到新视频。当前只支持 B 站。
+    </div>
+    <div class="view-bar" id="searchLogBar">
+      <div>
+        <div id="searchJobStatus">空闲</div>
+        <div id="searchJobLog" class="job-log"></div>
+      </div>
+    </div>
+    <h2 class="table-title">检索记录</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>开始时间</th>
+          <th>结束时间</th>
+          <th>平台</th>
+          <th>关键词</th>
+          <th>日期范围</th>
+          <th>状态</th>
+          <th class="num">新入库</th>
+          <th class="num">总入库</th>
+          <th class="num">搜索</th>
+          <th class="num">跳过</th>
+          <th class="num">失败</th>
+        </tr>
+      </thead>
+      <tbody id="runRows"></tbody>
+    </table>
+    <div id="runEmpty" hidden>还没有检索记录</div>
+    <h2 class="table-title">当前窗口</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>平台</th>
+          <th>关键词</th>
+          <th>日期窗口</th>
+          <th>状态</th>
+          <th class="num">接口条数</th>
+          <th class="num">入库条数</th>
+        </tr>
+      </thead>
+      <tbody id="searchRows"></tbody>
+      <tfoot id="searchTotal"></tfoot>
+    </table>
+    <div id="searchEmpty" hidden>还没有完成的检索窗口</div>
+  </section>
+  <section id="reviewView" hidden>
+    <div class="view-bar">
+      <select id="downloadFilter">
+        <option value="pending">待审核</option>
+        <option value="1">要下载</option>
+        <option value="0">不下载</option>
+        <option value="">全部</option>
+      </select>
+      <select id="monthFilter"><option value="">全部月份</option></select>
+      <select id="keywordFilter"><option value="">全部关键词</option></select>
+      <select id="cardSize">
+        <option value="240">小卡片</option>
+        <option value="320" selected>中卡片</option>
+        <option value="420">大卡片</option>
+      </select>
+      <input id="query" placeholder="搜索标题 / BV号 / 作者">
+      <a href="/compare" style="color:#8cbcff">尺寸对照</a>
+      <button id="prevPage">上一页</button>
+      <button id="nextPage">下一页</button>
+      <input id="coverMonth" placeholder="封面月份 2026-10" size="14">
+      <button id="coversBtn">补封面</button>
+      <button id="downloadBtn">下载已标记</button>
+      <button id="loginBtn">登录</button>
+      <span class="help">Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
+    </div>
+    <div class="view-bar">
+      <div>
+        <div id="reviewJobStatus">空闲</div>
+        <div id="reviewJobLog" class="job-log"></div>
+      </div>
+      <div id="qrBox">
+        <img id="qrImage" alt="登录二维码">
+        <span class="help">用手机 B 站 App 扫码</span>
+      </div>
+    </div>
+    <div id="grid"></div>
+    <div id="empty" hidden>没有符合条件的视频</div>
+  </section>
   <script>
-    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0 };
+    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0, jobStatus: "idle", jobError: "", view: "search" };
     const grid = document.getElementById("grid");
     const empty = document.getElementById("empty");
+    const jobButtons = ["collectBtn", "coversBtn", "downloadBtn", "loginBtn"];
+
+    function showView(name) {
+      state.view = name;
+      document.getElementById("searchView").hidden = name !== "search";
+      document.getElementById("reviewView").hidden = name !== "review";
+      document.getElementById("tabSearch").classList.toggle("active", name === "search");
+      document.getElementById("tabReview").classList.toggle("active", name === "review");
+    }
 
     async function loadSummary() {
       const data = await fetch("/api/summary").then(r => r.json());
       document.getElementById("summary").textContent =
-        `共 ${data.videos_total} · 待审 ${data.keep_pending} · 保留 ${data.keep_yes} · 排除 ${data.keep_no}`;
+        `共 ${data.videos_total} · 待审 ${data.download_pending} · 下载 ${data.download_yes} · 排除 ${data.download_no} · 已有文件 ${data.has_download}`;
+    }
+
+    async function loadWorkbench() {
+      const data = await fetch("/api/workbench").then(r => r.json());
+      document.getElementById("taskName").textContent = data.task;
+      document.getElementById("loginState").textContent = data.logged_in ? "已登录" : "未登录";
+      renderJob(data.job);
+    }
+
+    async function loadCollectRuns() {
+      const data = await fetch("/api/collect-runs").then(r => r.json());
+      const body = document.getElementById("runRows");
+      const emptyRuns = document.getElementById("runEmpty");
+      body.innerHTML = "";
+      emptyRuns.hidden = data.items.length > 0;
+      data.items.forEach(item => {
+        const row = document.createElement("tr");
+        const rangeText = item.date_from === item.date_to
+          ? item.date_from
+          : `${item.date_from} .. ${item.date_to}`;
+        row.innerHTML = `
+          <td>${escapeHtml(item.started_at || "")}</td>
+          <td>${escapeHtml(item.finished_at || "")}</td>
+          <td>${escapeHtml(item.platform_label || item.platform || "")}</td>
+          <td>${escapeHtml(item.keywords || "")}</td>
+          <td>${escapeHtml(rangeText)}</td>
+          <td>${escapeHtml(item.status_label || item.status || "")}</td>
+          <td class="num">${item.new_count}</td>
+          <td class="num">${item.videos_total}</td>
+          <td class="num">${item.searched}</td>
+          <td class="num">${item.skipped}</td>
+          <td class="num">${item.failed}</td>`;
+        body.appendChild(row);
+      });
+    }
+
+    async function loadSearches() {
+      const data = await fetch("/api/searches").then(r => r.json());
+      const body = document.getElementById("searchRows");
+      const total = document.getElementById("searchTotal");
+      const emptySearch = document.getElementById("searchEmpty");
+      body.innerHTML = "";
+      emptySearch.hidden = data.items.length > 0;
+      data.items.forEach(item => {
+        const row = document.createElement("tr");
+        const windowText = item.date_from === item.date_to ? item.date_from : `${item.date_from} .. ${item.date_to}`;
+        row.innerHTML = `
+          <td>${escapeHtml(item.platform_label || item.platform || "")}</td>
+          <td>${escapeHtml(item.keyword)}</td>
+          <td>${escapeHtml(windowText)}</td>
+          <td>${escapeHtml(item.status_label)}</td>
+          <td class="num">${escapeHtml(item.hit_count || "")}</td>
+          <td class="num">${item.stored_count}</td>`;
+        body.appendChild(row);
+      });
+      total.innerHTML = data.items.length
+        ? `<tr><td colspan="4">合计</td><td class="num">${data.hit_total}</td><td class="num">${data.stored_total}</td></tr>`
+        : "";
+    }
+
+    function jobText(job, visible) {
+      if (!visible) {
+        if (job.status === "running") return "其他任务进行中";
+        return state.jobError || "空闲";
+      }
+      if (job.status === "idle") return state.jobError || "空闲";
+      return `${job.kind} · ${job.status} · ${job.message || ""}`;
+    }
+
+    function renderJob(job) {
+      state.jobStatus = job.status;
+      const busy = job.status === "running";
+      jobButtons.forEach(id => { document.getElementById(id).disabled = busy; });
+      if (job.status !== "idle") state.jobError = "";
+      const searchVisible = job.kind === "collect";
+      const reviewVisible = job.kind === "covers" || job.kind === "download" || job.kind === "login";
+      document.getElementById("searchJobStatus").textContent = jobText(job, searchVisible);
+      document.getElementById("reviewJobStatus").textContent = jobText(job, reviewVisible);
+      const searchLog = document.getElementById("searchJobLog");
+      const nextSearchLogs = searchVisible ? (job.logs || []).join("\\n") : "";
+      if (searchLog.textContent !== nextSearchLogs) {
+        searchLog.textContent = nextSearchLogs;
+        searchLog.scrollTop = searchLog.scrollHeight;
+      }
+      document.getElementById("reviewJobLog").textContent = reviewVisible ? (job.logs || []).join("\\n") : "";
+      const qrBox = document.getElementById("qrBox");
+      if (job.kind === "login" && job.qr_ready && job.status === "running") {
+        qrBox.style.display = "flex";
+        document.getElementById("qrImage").src = "/login-qr.png?t=" + Date.now();
+      } else {
+        qrBox.style.display = "none";
+      }
     }
 
     async function loadFilters() {
       const data = await fetch("/api/filters").then(r => r.json());
       const monthFilter = document.getElementById("monthFilter");
       const keywordFilter = document.getElementById("keywordFilter");
+      const monthValue = monthFilter.value;
+      const keywordValue = keywordFilter.value;
+      monthFilter.innerHTML = '<option value="">全部月份</option>';
+      keywordFilter.innerHTML = '<option value="">全部关键词</option>';
       data.months.forEach(month => {
         const option = document.createElement("option");
         option.value = month;
@@ -95,7 +331,17 @@ REVIEW_PAGE = """<!DOCTYPE html>
         option.textContent = keyword;
         keywordFilter.appendChild(option);
       });
-      if (data.default_month) monthFilter.value = data.default_month;
+      if (monthValue && [...monthFilter.options].some(option => option.value === monthValue)) {
+        monthFilter.value = monthValue;
+      } else if (data.default_month) {
+        monthFilter.value = data.default_month;
+      }
+      if ([...keywordFilter.options].some(option => option.value === keywordValue)) {
+        keywordFilter.value = keywordValue;
+      }
+      if (!document.getElementById("coverMonth").value && data.default_month) {
+        document.getElementById("coverMonth").value = data.default_month;
+      }
     }
 
     function applyCardSize() {
@@ -104,12 +350,12 @@ REVIEW_PAGE = """<!DOCTYPE html>
     }
 
     async function loadPage() {
-      const keep = document.getElementById("keepFilter").value;
+      const isDownload = document.getElementById("downloadFilter").value;
       const month = document.getElementById("monthFilter").value;
       const keyword = document.getElementById("keywordFilter").value;
       const query = document.getElementById("query").value.trim();
       const params = new URLSearchParams({
-        keep, month, keyword, q: query, offset: String(state.offset), limit: String(state.limit)
+        is_download: isDownload, month, keyword, q: query, offset: String(state.offset), limit: String(state.limit)
       });
       const data = await fetch("/api/videos?" + params.toString()).then(r => r.json());
       state.items = data.items;
@@ -125,13 +371,14 @@ REVIEW_PAGE = """<!DOCTYPE html>
       state.items.forEach((item, index) => {
         const card = document.createElement("article");
         card.className = "card" + (index === state.index ? " active" : "") +
-          (item.keep === "yes" ? " yes" : item.keep === "no" ? " no" : "");
+          (item.is_download === "1" ? " yes" : item.is_download === "0" ? " no" : "");
         card.innerHTML = `
           <img src="${item.cover_src}" alt="">
           <div class="meta">
             <div class="title">${escapeHtml(item.title || item.video_id)}</div>
             <div class="sub">${escapeHtml(item.video_id)} · ${escapeHtml(item.author || "")}
-              · ${escapeHtml(item.keep)}${item.relevance ? " · " + item.relevance : ""}</div>
+              · ${escapeHtml(item.is_download || "pending")}${item.relevance ? " · " + item.relevance : ""}
+              ${item.has_download === "1" ? " · 已下载" : ""}</div>
           </div>`;
         card.onclick = () => { state.index = index; render(); };
         grid.appendChild(card);
@@ -149,8 +396,13 @@ REVIEW_PAGE = """<!DOCTYPE html>
         body: JSON.stringify({ video_id: item.video_id, ...patch })
       });
       const updated = await response.json();
+      if (!response.ok) {
+        state.jobError = updated.error || "审核失败";
+        document.getElementById("reviewJobStatus").textContent = state.jobError;
+        return;
+      }
       state.items[state.index] = { ...item, ...updated };
-      if (document.getElementById("keepFilter").value === "pending" && updated.keep !== "pending") {
+      if (document.getElementById("downloadFilter").value === "pending" && updated.is_download) {
         state.items.splice(state.index, 1);
         if (state.index >= state.items.length) state.index = Math.max(0, state.items.length - 1);
         if (!state.items.length) await loadPage();
@@ -161,13 +413,32 @@ REVIEW_PAGE = """<!DOCTYPE html>
       await loadSummary();
     }
 
+    async function startJob(path, payload) {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {})
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        state.jobError = data.error || "无法开始任务";
+        const statusId = state.view === "search" ? "searchJobStatus" : "reviewJobStatus";
+        document.getElementById(statusId).textContent = state.jobError;
+        return;
+      }
+      state.jobError = "";
+      renderJob(data);
+    }
+
     function escapeHtml(value) {
       return String(value).replace(/[&<>"']/g, ch => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[ch]));
     }
 
-    document.getElementById("keepFilter").onchange = () => { state.offset = 0; loadPage(); };
+    document.getElementById("tabSearch").onclick = () => showView("search");
+    document.getElementById("tabReview").onclick = () => showView("review");
+    document.getElementById("downloadFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("monthFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("keywordFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("cardSize").onchange = applyCardSize;
@@ -178,24 +449,59 @@ REVIEW_PAGE = """<!DOCTYPE html>
     document.getElementById("nextPage").onclick = () => {
       if (state.offset + state.limit < state.total) { state.offset += state.limit; loadPage(); }
     };
+    document.getElementById("collectBtn").onclick = () => {
+      const keywords = document.getElementById("collectKeywords").value
+        .split(/[,，]/).map(item => item.trim()).filter(Boolean);
+      startJob("/api/jobs/collect", {
+        keywords,
+        date_from: document.getElementById("collectFrom").value,
+        date_to: document.getElementById("collectTo").value
+      });
+    };
+    document.getElementById("coversBtn").onclick = () => {
+      startJob("/api/jobs/covers", { month: document.getElementById("coverMonth").value.trim() });
+    };
+    document.getElementById("downloadBtn").onclick = () => startJob("/api/jobs/download", {});
+    document.getElementById("loginBtn").onclick = () => startJob("/api/jobs/login", {});
     document.addEventListener("keydown", event => {
+      if (state.view !== "review") return;
       if (event.target.matches("input, select, textarea")) return;
       if (event.key === "ArrowRight" || event.key === "j") {
         state.index = Math.min(state.items.length - 1, state.index + 1); render();
       } else if (event.key === "ArrowLeft" || event.key === "k") {
         state.index = Math.max(0, state.index - 1); render();
       } else if (event.key === "y" || event.key === "Y") {
-        review({ keep: "yes" });
+        review({ is_download: "1" });
       } else if (event.key === "n" || event.key === "N") {
-        review({ keep: "no" });
+        review({ is_download: "0" });
       } else if ("12345".includes(event.key)) {
         review({ relevance: event.key });
       } else if (event.key === "Enter" && state.items[state.index]) {
         window.open(state.items[state.index].url, "_blank");
       }
     });
+    showView("search");
     applyCardSize();
+    loadWorkbench();
+    loadCollectRuns();
+    loadSearches();
     loadFilters().then(loadPage);
+    setInterval(async () => {
+      const previous = state.jobStatus;
+      const job = await fetch("/api/job").then(r => r.json());
+      renderJob(job);
+      if (job.status === "running" && job.kind === "collect") {
+        await loadCollectRuns();
+        await loadSearches();
+      }
+      if (previous === "running" && job.status !== "running") {
+        await loadWorkbench();
+        await loadCollectRuns();
+        await loadSearches();
+        await loadFilters();
+        await loadPage();
+      }
+    }, 1000);
   </script>
 </body>
 </html>
@@ -218,7 +524,7 @@ COMPARE_PAGE = """<!DOCTYPE html>
 </head>
 <body>
   <header>
-    <a href="/">返回审核</a>
+    <a href="/">返回工作台</a>
     <strong> 同一封面三种尺寸：320 / 672 / 1280</strong>
   </header>
   <div id="rows"></div>
@@ -250,16 +556,20 @@ def serve_review(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
+    create: bool = False,
 ) -> ThreadingHTTPServer:
-    """Start the local review server and optionally open a browser."""
-    prepare_task(task_path, create=False)
-    server = ThreadingHTTPServer((host, port), _handler_for(task_path))
+    """Start the local workbench server and optionally open a browser."""
+    task_dir = prepare_task(task_path, create=create)
+    fail_interrupted_collect_runs(task_dir)
+    runner = JobRunner(task_dir)
+    server = ThreadingHTTPServer((host, port), _handler_for(task_dir, runner))
     url = f"http://{host}:{server.server_address[1]}/"
     if open_browser:
         webbrowser.open(url)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     server.review_url = url  # type: ignore[attr-defined]
+    server.job_runner = runner  # type: ignore[attr-defined]
     return server
 
 
@@ -268,10 +578,17 @@ def run_review(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
+    create: bool = False,
 ) -> None:
-    """Serve the review page until interrupted."""
-    server = serve_review(task_path, host=host, port=port, open_browser=open_browser)
-    print(f"review: {server.review_url}")  # type: ignore[attr-defined]
+    """Serve the workbench until interrupted."""
+    server = serve_review(
+        task_path,
+        host=host,
+        port=port,
+        open_browser=open_browser,
+        create=create,
+    )
+    print(f"workbench: {server.review_url}")  # type: ignore[attr-defined]
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
@@ -281,7 +598,7 @@ def run_review(
         server.server_close()
 
 
-def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
+def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHandler]:
     cover_dir = cover_dir_for(task_path)
 
     class ReviewHandler(BaseHTTPRequestHandler):
@@ -293,11 +610,26 @@ def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/api/summary":
                 self._json(200, catalog_summary(task_path))
                 return
+            if parsed.path == "/api/workbench":
+                payload = session_status()
+                payload["task"] = str(resolve_task_dir(task_path))
+                payload["job"] = runner.snapshot().as_dict()
+                self._json(200, payload)
+                return
+            if parsed.path == "/api/job":
+                self._json(200, runner.snapshot().as_dict())
+                return
             if parsed.path == "/api/filters":
                 self._json(200, _catalog_filters(task_path))
                 return
             if parsed.path == "/api/videos":
                 self._json(200, _list_videos(task_path, parse_qs(parsed.query)))
+                return
+            if parsed.path == "/api/searches":
+                self._json(200, _list_searches(task_path))
+                return
+            if parsed.path == "/api/collect-runs":
+                self._json(200, _list_collect_runs(task_path))
                 return
             if parsed.path == "/compare":
                 self._send(
@@ -309,6 +641,13 @@ def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
                 return
             if parsed.path.startswith("/compare-covers/"):
                 self._send_compare_cover(parsed.path)
+                return
+            if parsed.path == "/login-qr.png":
+                qr_path = runner.qr_path
+                if not qr_path.is_file():
+                    self._json(404, {"error": "qr not found"})
+                    return
+                self._send(200, qr_path.read_bytes(), "image/png")
                 return
             if parsed.path.startswith("/covers/"):
                 video_id = Path(parsed.path).stem
@@ -322,23 +661,40 @@ def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/api/review":
-                self._json(404, {"error": "not found"})
-                return
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length) or b"{}")
             try:
-                video = update_video_review(
-                    task_path,
-                    str(payload.get("video_id") or ""),
-                    keep=payload.get("keep"),
-                    relevance=payload.get("relevance"),
-                    note=payload.get("note"),
-                )
-            except ValueError as exc:
+                payload = _read_json(self)
+            except (json.JSONDecodeError, ValueError) as exc:
                 self._json(400, {"error": str(exc)})
                 return
-            self._json(200, _video_payload(video))
+            if parsed.path == "/api/review":
+                if runner.is_running() and runner.snapshot().kind != "login":
+                    self._json(409, {"error": "当前任务还在运行，完成后再审核"})
+                    return
+                try:
+                    video = update_video_review(
+                        task_path,
+                        str(payload.get("video_id") or ""),
+                        is_download=payload.get("is_download"),
+                        relevance=payload.get("relevance"),
+                        note=payload.get("note"),
+                    )
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                self._json(200, _video_payload(video))
+                return
+            try:
+                snapshot = _start_job(runner, parsed.path, payload)
+            except JobBusyError as exc:
+                self._json(409, {"error": str(exc)})
+                return
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            if snapshot is None:
+                self._json(404, {"error": "not found"})
+                return
+            self._json(200, snapshot.as_dict())
 
         def _send_compare_cover(self, path: str) -> None:
             parts = Path(path).parts
@@ -371,9 +727,115 @@ def _handler_for(task_path: Path) -> type[BaseHTTPRequestHandler]:
     return ReviewHandler
 
 
+def _start_job(runner: JobRunner, path: str, payload: dict) -> object:
+    if path == "/api/jobs/collect":
+        keywords = payload.get("keywords") or []
+        if isinstance(keywords, str):
+            keywords = [part.strip() for part in keywords.split(",") if part.strip()]
+        return runner.start_collect(
+            list(keywords),
+            str(payload.get("date_from") or ""),
+            str(payload.get("date_to") or ""),
+        )
+    if path == "/api/jobs/covers":
+        return runner.start_covers(month=str(payload.get("month") or ""))
+    if path == "/api/jobs/download":
+        return runner.start_download()
+    if path == "/api/jobs/login":
+        return runner.start_login(relogin=bool(payload.get("relogin")))
+    return None
+
+
+def _read_json(handler: BaseHTTPRequestHandler) -> dict:
+    length = int(handler.headers.get("Content-Length", "0"))
+    raw = handler.rfile.read(length) if length else b"{}"
+    if not raw:
+        return {}
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("JSON body must be an object")
+    return payload
+
+
+def _list_collect_runs(task_path: Path) -> dict[str, object]:
+    items = [
+        {
+            "id": row.id,
+            "started_at": row.started_at,
+            "finished_at": row.finished_at,
+            "platform": row.platform,
+            "platform_label": PLATFORM_LABELS.get(row.platform, row.platform),
+            "keywords": row.keywords,
+            "date_from": row.date_from,
+            "date_to": row.date_to,
+            "status": row.status,
+            "status_label": COLLECT_RUN_STATUS_LABELS.get(row.status, row.status),
+            "new_count": row.new_count,
+            "videos_total": row.videos_total,
+            "searched": row.searched,
+            "skipped": row.skipped,
+            "split": row.split,
+            "truncated": row.truncated,
+            "failed": row.failed,
+            "error": row.error,
+        }
+        for row in load_collect_runs(task_path)
+    ]
+    return {"total": len(items), "items": items}
+
+
+def _list_searches(task_path: Path) -> dict[str, object]:
+    videos, searches = load_catalog(task_path)
+    items = []
+    hit_total = 0
+    stored_total = 0
+    for search in searches:
+        if search.status == SEARCH_SPLIT:
+            continue
+        date_to = search.date_to or search.date_from
+        stored_count = sum(
+            1
+            for video in videos
+            if search.keyword
+            in {part.strip() for part in video.keywords.split(",") if part.strip()}
+            and search.date_from <= video.pubdate[:10] <= date_to
+        )
+        hit_count = _parse_count(search.hit_count)
+        hit_total += hit_count
+        stored_total += stored_count
+        items.append(
+            {
+                "platform": search.platform,
+                "platform_label": PLATFORM_LABELS.get(search.platform, search.platform),
+                "keyword": search.keyword,
+                "date_from": search.date_from,
+                "date_to": date_to,
+                "status": search.status,
+                "status_label": SEARCH_STATUS_LABELS.get(search.status, search.status),
+                "hit_count": search.hit_count,
+                "stored_count": stored_count,
+                "error": search.error,
+            }
+        )
+    items.sort(key=lambda item: (item["keyword"], item["date_from"], item["date_to"]))
+    return {
+        "total": len(items),
+        "hit_total": hit_total,
+        "stored_total": stored_total,
+        "items": items,
+    }
+
+
+def _parse_count(value: str) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
 def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, object]:
     videos, _ = load_catalog(task_path)
-    keep = _first(query, "keep")
+    is_download = _first(query, "is_download")
     month = _first(query, "month")
     keyword = _first(query, "keyword")
     text = _first(query, "q").lower()
@@ -381,7 +843,9 @@ def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, obje
     limit = int(_first(query, "limit") or 60)
     filtered = []
     for video in videos:
-        if keep and video.keep != keep:
+        if is_download == "pending" and video.is_download:
+            continue
+        if is_download in {"0", "1"} and video.is_download != is_download:
             continue
         if month and not video.pubdate.startswith(month):
             continue
@@ -410,7 +874,8 @@ def _video_payload(video) -> dict[str, str]:
         "title": video.title,
         "author": video.author,
         "url": video.url,
-        "keep": video.keep,
+        "is_download": video.is_download,
+        "has_download": video.has_download,
         "relevance": video.relevance,
         "note": video.note,
         "keywords": video.keywords,
