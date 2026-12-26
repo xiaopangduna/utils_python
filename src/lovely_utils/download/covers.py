@@ -109,6 +109,12 @@ def attach_cached_cover(video: VideoRow, cover_dir: Path) -> bool:
     return True
 
 
+def missing_cover_count(task_path: Path) -> int:
+    """Return how many catalog videos still have no local cover file."""
+    videos, _ = load_catalog(task_path)
+    return sum(1 for video in videos if not video.cover)
+
+
 def fill_task_covers(
     task_path: Path,
     delay: float = COVER_DELAY_SECONDS,
@@ -129,7 +135,7 @@ def fill_task_covers(
     if workers < 1:
         raise ValueError(f"Cover workers must be at least 1: {workers}")
     task_path = prepare_task(task_path, create=False)
-    videos, searches = load_catalog(task_path)
+    videos, _searches = load_catalog(task_path)
     cover_dir = cover_dir_for(task_path)
     result = CoverFillResult(task_path=task_path)
     total = len(videos)
@@ -181,7 +187,15 @@ def fill_task_covers(
                     else:
                         result.missing += 1
     finally:
-        save_catalog(task_path, videos, searches)
+        latest_videos, latest_searches = load_catalog(task_path)
+        filled = {video.key: video for video in videos}
+        for row in latest_videos:
+            source = filled.get(row.key)
+            if source is None:
+                continue
+            if source.cover_url:
+                row.cover_url = source.cover_url
+        save_catalog(task_path, latest_videos, latest_searches)
     return result
 
 

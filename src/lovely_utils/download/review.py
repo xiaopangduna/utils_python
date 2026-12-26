@@ -180,8 +180,6 @@ REVIEW_PAGE = """<!DOCTYPE html>
       <a href="/compare" style="color:#8cbcff">尺寸对照</a>
       <button id="prevPage">上一页</button>
       <button id="nextPage">下一页</button>
-      <input id="coverMonth" placeholder="封面月份 2026-10" size="14">
-      <button id="coversBtn">补封面</button>
       <button id="downloadBtn">下载已标记</button>
       <button id="loginBtn">登录</button>
       <span class="help">Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
@@ -200,10 +198,10 @@ REVIEW_PAGE = """<!DOCTYPE html>
     <div id="empty" hidden>没有符合条件的视频</div>
   </section>
   <script>
-    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0, jobStatus: "idle", jobError: "", view: "search" };
+    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0, jobStatus: "idle", coverStatus: "idle", jobError: "", view: "search" };
     const grid = document.getElementById("grid");
     const empty = document.getElementById("empty");
-    const jobButtons = ["collectBtn", "coversBtn", "downloadBtn", "loginBtn"];
+    const jobButtons = ["collectBtn", "downloadBtn", "loginBtn"];
 
     function showView(name) {
       state.view = name;
@@ -211,6 +209,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
       document.getElementById("reviewView").hidden = name !== "review";
       document.getElementById("tabSearch").classList.toggle("active", name === "search");
       document.getElementById("tabReview").classList.toggle("active", name === "review");
+      if (name === "review") ensureCovers();
     }
 
     async function loadSummary() {
@@ -287,21 +286,25 @@ REVIEW_PAGE = """<!DOCTYPE html>
     }
 
     function renderJob(job) {
+      const covers = job.covers || {};
       state.jobStatus = job.status;
-      const busy = job.status === "running";
+      state.coverStatus = covers.status || "idle";
+      const busy = job.status === "running" || covers.status === "running";
       jobButtons.forEach(id => { document.getElementById(id).disabled = busy; });
       if (job.status !== "idle") state.jobError = "";
       const searchVisible = job.kind === "collect";
-      const reviewVisible = job.kind === "covers" || job.kind === "download" || job.kind === "login";
+      const reviewVisible = job.kind === "download" || job.kind === "login";
       document.getElementById("searchJobStatus").textContent = jobText(job, searchVisible);
-      document.getElementById("reviewJobStatus").textContent = jobText(job, reviewVisible);
+      document.getElementById("reviewJobStatus").textContent = reviewStatusText(job, covers, reviewVisible);
       const searchLog = document.getElementById("searchJobLog");
       const nextSearchLogs = searchVisible ? (job.logs || []).join("\\n") : "";
       if (searchLog.textContent !== nextSearchLogs) {
         searchLog.textContent = nextSearchLogs;
         searchLog.scrollTop = searchLog.scrollHeight;
       }
-      document.getElementById("reviewJobLog").textContent = reviewVisible ? (job.logs || []).join("\\n") : "";
+      const reviewLog = document.getElementById("reviewJobLog");
+      reviewLog.hidden = !reviewVisible;
+      reviewLog.textContent = reviewVisible ? (job.logs || []).join("\\n") : "";
       const qrBox = document.getElementById("qrBox");
       if (job.kind === "login" && job.qr_ready && job.status === "running") {
         qrBox.style.display = "flex";
@@ -309,6 +312,22 @@ REVIEW_PAGE = """<!DOCTYPE html>
       } else {
         qrBox.style.display = "none";
       }
+    }
+
+    function reviewStatusText(job, covers, reviewVisible) {
+      if (covers.status === "running") return covers.message || "正在补封面";
+      if (covers.status === "failed") return covers.error || covers.message || "补封面失败";
+      if (reviewVisible) return jobText(job, true);
+      if (covers.message) return covers.message;
+      return state.jobError || "空闲";
+    }
+
+    async function ensureCovers() {
+      await fetch("/api/covers/ensure", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
     }
 
     async function loadFilters() {
@@ -338,9 +357,6 @@ REVIEW_PAGE = """<!DOCTYPE html>
       }
       if ([...keywordFilter.options].some(option => option.value === keywordValue)) {
         keywordFilter.value = keywordValue;
-      }
-      if (!document.getElementById("coverMonth").value && data.default_month) {
-        document.getElementById("coverMonth").value = data.default_month;
       }
     }
 
@@ -458,9 +474,6 @@ REVIEW_PAGE = """<!DOCTYPE html>
         date_to: document.getElementById("collectTo").value
       });
     };
-    document.getElementById("coversBtn").onclick = () => {
-      startJob("/api/jobs/covers", { month: document.getElementById("coverMonth").value.trim() });
-    };
     document.getElementById("downloadBtn").onclick = () => startJob("/api/jobs/download", {});
     document.getElementById("loginBtn").onclick = () => startJob("/api/jobs/login", {});
     document.addEventListener("keydown", event => {
@@ -488,16 +501,24 @@ REVIEW_PAGE = """<!DOCTYPE html>
     loadFilters().then(loadPage);
     setInterval(async () => {
       const previous = state.jobStatus;
+      const previousCovers = state.coverStatus;
       const job = await fetch("/api/job").then(r => r.json());
       renderJob(job);
       if (job.status === "running" && job.kind === "collect") {
         await loadCollectRuns();
         await loadSearches();
       }
+      if ((job.covers || {}).status === "running" && state.view === "review") {
+        await loadPage();
+      }
       if (previous === "running" && job.status !== "running") {
         await loadWorkbench();
         await loadCollectRuns();
         await loadSearches();
+        await loadFilters();
+        await loadPage();
+      }
+      if (previousCovers === "running" && (job.covers || {}).status !== "running") {
         await loadFilters();
         await loadPage();
       }
@@ -557,11 +578,14 @@ def serve_review(
     port: int = 8765,
     open_browser: bool = True,
     create: bool = False,
+    auto_covers: bool = True,
 ) -> ThreadingHTTPServer:
     """Start the local workbench server and optionally open a browser."""
     task_dir = prepare_task(task_path, create=create)
     fail_interrupted_collect_runs(task_dir)
     runner = JobRunner(task_dir)
+    if auto_covers:
+        runner.ensure_covers()
     server = ThreadingHTTPServer((host, port), _handler_for(task_dir, runner))
     url = f"http://{host}:{server.server_address[1]}/"
     if open_browser:
@@ -613,11 +637,11 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
             if parsed.path == "/api/workbench":
                 payload = session_status()
                 payload["task"] = str(resolve_task_dir(task_path))
-                payload["job"] = runner.snapshot().as_dict()
+                payload["job"] = runner.public_state()
                 self._json(200, payload)
                 return
             if parsed.path == "/api/job":
-                self._json(200, runner.snapshot().as_dict())
+                self._json(200, runner.public_state())
                 return
             if parsed.path == "/api/filters":
                 self._json(200, _catalog_filters(task_path))
@@ -683,6 +707,10 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
                     return
                 self._json(200, _video_payload(video))
                 return
+            if parsed.path == "/api/covers/ensure":
+                runner.ensure_covers()
+                self._json(200, runner.public_state())
+                return
             try:
                 snapshot = _start_job(runner, parsed.path, payload)
             except JobBusyError as exc:
@@ -694,7 +722,7 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
             if snapshot is None:
                 self._json(404, {"error": "not found"})
                 return
-            self._json(200, snapshot.as_dict())
+            self._json(200, runner.public_state())
 
         def _send_compare_cover(self, path: str) -> None:
             parts = Path(path).parts

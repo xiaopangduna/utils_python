@@ -13,7 +13,7 @@ from .bilibili.login import ensure_bilibili_login
 from .bilibili.search import BilibiliSearcher
 from .catalog import CATALOG_TZ, parse_iso_date
 from .collect import collect_videos
-from .covers import fill_task_covers
+from .covers import fill_task_covers, missing_cover_count
 from .pace import (
     COVER_DELAY_SECONDS,
     COVER_WORKERS,
@@ -61,13 +61,15 @@ class JobSnapshot:
 
 
 class JobRunner:
-    """Run one collect, covers, download, or login job at a time."""
+    """Run collect, download, or login exclusively, and fill covers in the background."""
 
     def __init__(self, task_path: Path):
         self.task_path = resolve_task_dir(task_path)
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._snapshot = JobSnapshot()
+        self._cover_thread: threading.Thread | None = None
+        self._cover_snapshot = JobSnapshot()
 
     @property
     def qr_path(self) -> Path:
@@ -89,6 +91,41 @@ class JobRunner:
 
     def is_running(self) -> bool:
         return self.snapshot().status == "running"
+
+    def covers_running(self) -> bool:
+        return self.cover_snapshot().status == "running"
+
+    def cover_snapshot(self) -> JobSnapshot:
+        with self._lock:
+            current = self._cover_snapshot
+            return JobSnapshot(
+                kind=current.kind,
+                status=current.status,
+                message=current.message,
+                error=current.error,
+                started_at=current.started_at,
+                finished_at=current.finished_at,
+                logs=list(current.logs),
+            )
+
+    def public_state(self) -> dict[str, object]:
+        payload = self.snapshot().as_dict()
+        payload["covers"] = self.cover_snapshot().as_dict()
+        return payload
+
+    def ensure_covers(self) -> JobSnapshot | None:
+        """Start filling missing covers when no exclusive job is running."""
+        if self.is_running() or self.covers_running():
+            return None
+        if missing_cover_count(self.task_path) == 0:
+            with self._lock:
+                if self._cover_snapshot.status == "idle":
+                    self._cover_snapshot.message = "封面已齐"
+            return None
+        try:
+            return self.start_covers()
+        except JobBusyError:
+            return None
 
     def start_collect(
         self,
@@ -146,15 +183,13 @@ class JobRunner:
                 delay=cover_delay,
                 workers=cover_workers,
                 month=month.strip(),
-                on_status=self._log,
+                on_status=self._cover_status,
             )
-            return (
-                "covers done: "
-                f"filled {result.filled}, reused {result.reused}, "
-                f"missing {result.missing}"
-            )
+            if result.missing:
+                return f"还缺 {result.missing} 张"
+            return "封面已齐"
 
-        return self._start("covers", run)
+        return self._start_covers(run)
 
     def start_download(
         self,
@@ -198,6 +233,8 @@ class JobRunner:
                 raise JobBusyError(
                     f"Job already running: {self._snapshot.kind or 'unknown'}"
                 )
+            if self._cover_snapshot.status == "running":
+                raise JobBusyError("Cover fill is still running")
             self._snapshot = JobSnapshot(
                 kind=kind,
                 status="running",
@@ -214,6 +251,30 @@ class JobRunner:
         thread.start()
         return self.snapshot()
 
+    def _start_covers(self, action: Callable[[], str]) -> JobSnapshot:
+        with self._lock:
+            if self._snapshot.status == "running":
+                raise JobBusyError(
+                    f"Job already running: {self._snapshot.kind or 'unknown'}"
+                )
+            if self._cover_snapshot.status == "running":
+                raise JobBusyError("Cover fill is still running")
+            self._cover_snapshot = JobSnapshot(
+                kind="covers",
+                status="running",
+                message="正在补封面",
+                started_at=_now_text(),
+            )
+        thread = threading.Thread(
+            target=self._run_covers,
+            args=(action,),
+            daemon=True,
+            name="download-job-covers",
+        )
+        self._cover_thread = thread
+        thread.start()
+        return self.cover_snapshot()
+
     def _run(self, kind: str, action: Callable[[], str]) -> None:
         try:
             message = action()
@@ -224,12 +285,40 @@ class JobRunner:
                 self._snapshot.message = f"{kind} failed: {exc}"
                 self._snapshot.finished_at = _now_text()
                 self._append_log_locked(self._snapshot.message)
+            if kind == "collect":
+                self.ensure_covers()
             return
         with self._lock:
             self._snapshot.status = "done"
             self._snapshot.message = message
             self._snapshot.finished_at = _now_text()
             self._append_log_locked(message)
+        if kind == "collect":
+            self.ensure_covers()
+
+    def _run_covers(self, action: Callable[[], str]) -> None:
+        try:
+            message = action()
+        except Exception as exc:  # noqa: BLE001 - job errors must surface to the page
+            with self._lock:
+                self._cover_snapshot.status = "failed"
+                self._cover_snapshot.error = str(exc)
+                self._cover_snapshot.message = f"补封面失败: {exc}"
+                self._cover_snapshot.finished_at = _now_text()
+            return
+        with self._lock:
+            self._cover_snapshot.status = "done"
+            self._cover_snapshot.message = message
+            self._cover_snapshot.finished_at = _now_text()
+
+    def _cover_status(self, message: str) -> None:
+        text = message
+        if message.startswith("cover "):
+            parts = message.split()
+            if len(parts) >= 2:
+                text = f"正在补封面 {parts[1]}"
+        with self._lock:
+            self._cover_snapshot.message = text
 
     def _log(self, message: str) -> None:
         with self._lock:

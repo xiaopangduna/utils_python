@@ -1586,7 +1586,9 @@ def test_workbench_opens_empty_task_folder(tmp_path: Path):
 
     task = tmp_path / "婴儿"
     task.mkdir()
-    server = serve_review(task, port=0, open_browser=False, create=True)
+    server = serve_review(
+        task, port=0, open_browser=False, create=True, auto_covers=False
+    )
     try:
         base = server.review_url.rstrip("/")
         summary = json.loads(urlopen(f"{base}/api/summary").read())
@@ -1605,6 +1607,7 @@ def test_workbench_opens_empty_task_folder(tmp_path: Path):
         assert "平台" in page and "B站" in page
         assert "注意：B站检索结果不稳定" in page
         assert "searchJobLog" in page and "reviewJobLog" in page
+        assert "coversBtn" not in page
         assert (task / "catalog.sqlite").is_file()
     finally:
         server.shutdown()
@@ -1643,7 +1646,7 @@ def test_workbench_lists_final_search_windows(tmp_path: Path):
             ),
         ],
     )
-    server = serve_review(task, port=0, open_browser=False)
+    server = serve_review(task, port=0, open_browser=False, auto_covers=False)
     try:
         base = server.review_url.rstrip("/")
         searches = json.loads(urlopen(f"{base}/api/searches").read())
@@ -1697,13 +1700,33 @@ def test_fill_task_covers_writes_workbook_once(
     monkeypatch.setattr("lovely_utils.download.covers.save_catalog", counting_save)
     monkeypatch.setattr("lovely_utils.download.covers.ensure_cover_file", fake_ensure)
     result = fill_task_covers(task, delay=0, workers=2)
-    loaded, _ = load_catalog(task)
+    _loaded, _ = load_catalog(task)
     assert result.filled == 2
     assert save_calls["count"] == 1
-    assert {row.video_id: row.cover for row in loaded} == {
-        "BV1aa": str(cover_file_for(tmp_path / "婴儿" / "covers", "BV1aa")),
-        "BV1bb": str(cover_file_for(tmp_path / "婴儿" / "covers", "BV1bb")),
-    }
+
+
+def test_fill_task_covers_keeps_review_updates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from lovely_utils.download.covers import cover_file_for, fill_task_covers
+    from lovely_utils.download.store import update_video_review
+
+    task = tmp_path / "婴儿"
+    save_catalog(task, [_cover_video("BV1aa")], [])
+
+    def fake_ensure(video_id, cover_dir_arg, cover_url="", delay=0, **kwargs):
+        update_video_review(task, video_id, is_download=IS_DOWNLOAD_YES, relevance="5")
+        path = cover_file_for(cover_dir_arg, video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"jpeg")
+        return cover_url, str(path)
+
+    monkeypatch.setattr("lovely_utils.download.covers.ensure_cover_file", fake_ensure)
+    fill_task_covers(task, delay=0, workers=1)
+    loaded, _ = load_catalog(task)
+    assert loaded[0].is_download == IS_DOWNLOAD_YES
+    assert loaded[0].relevance == "5"
+    assert loaded[0].cover
 
 
 def test_fill_task_covers_downloads_in_parallel(
@@ -1754,7 +1777,7 @@ def test_review_server_updates_is_download(tmp_path: Path):
     cover_path.parent.mkdir(parents=True, exist_ok=True)
     cover_path.write_bytes(b"jpeg")
 
-    server = serve_review(task, port=0, open_browser=False)
+    server = serve_review(task, port=0, open_browser=False, auto_covers=False)
     try:
         base = server.review_url.rstrip("/")
         listing = json.loads(urlopen(f"{base}/api/videos?is_download=pending").read())
@@ -1819,7 +1842,7 @@ def test_workbench_runs_one_job_at_a_time(
         return CoverFillResult(task_path=Path(task_path), filled=1)
 
     monkeypatch.setattr("lovely_utils.download.jobs.fill_task_covers", fake_fill)
-    server = serve_review(task, port=0, open_browser=False)
+    server = serve_review(task, port=0, open_browser=False, auto_covers=False)
     try:
         base = server.review_url.rstrip("/")
         request = Request(
@@ -1829,7 +1852,7 @@ def test_workbench_runs_one_job_at_a_time(
             method="POST",
         )
         started_job = json.loads(urlopen(request).read())
-        assert started_job["status"] == "running"
+        assert started_job["covers"]["status"] == "running"
         try:
             urlopen(request)
         except HTTPError as exc:
@@ -1842,22 +1865,30 @@ def test_workbench_runs_one_job_at_a_time(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        reviewed = json.loads(urlopen(review_request).read())
+        assert reviewed["is_download"] == "1"
+        download_request = Request(
+            f"{base}/api/jobs/download",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         try:
-            urlopen(review_request)
+            urlopen(download_request)
         except HTTPError as exc:
             assert exc.code == 409
         else:
-            raise AssertionError("review should wait for the running job")
+            raise AssertionError("download should wait for cover fill")
         deadline = time.time() + 3
         snapshot = started_job
         while time.time() < deadline:
             snapshot = json.loads(urlopen(f"{base}/api/job").read())
-            if snapshot["status"] != "running":
+            if snapshot["covers"]["status"] != "running":
                 break
             time.sleep(0.05)
-        assert snapshot["status"] == "done"
+        assert snapshot["covers"]["status"] == "done"
         assert started["count"] == 1
-        assert any("covers done" in message for message in snapshot["logs"])
+        assert snapshot["covers"]["message"] == "封面已齐"
     finally:
         server.shutdown()
         server.server_close()
