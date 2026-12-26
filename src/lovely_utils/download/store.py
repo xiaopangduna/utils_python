@@ -189,6 +189,33 @@ def update_video_review(
     return video
 
 
+def update_videos_download(
+    task_path: Path,
+    video_ids: list[str],
+    is_download: str,
+    *,
+    platform: str = "bilibili",
+) -> int:
+    """Set ``is_download`` for each video id and return how many rows changed.
+
+    Raises:
+        ValueError: ``video_ids`` is empty or a review value is invalid.
+    """
+    cleaned = [video_id.strip() for video_id in video_ids if str(video_id).strip()]
+    if not cleaned:
+        raise ValueError("At least one video_id is required")
+    updated = 0
+    for video_id in cleaned:
+        update_video_review(
+            task_path,
+            video_id,
+            is_download=is_download,
+            platform=platform,
+        )
+        updated += 1
+    return updated
+
+
 def start_collect_run(
     task_path: Path,
     keywords: list[str],

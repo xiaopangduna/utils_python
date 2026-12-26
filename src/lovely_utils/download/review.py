@@ -18,6 +18,7 @@ from .store import (
     load_catalog,
     load_collect_runs,
     update_video_review,
+    update_videos_download,
 )
 from .task import cover_dir_for, prepare_task, resolve_task_dir
 
@@ -73,15 +74,26 @@ REVIEW_PAGE = """<!DOCTYPE html>
     #qrBox img { width: 120px; height: 120px; background: #fff; }
     #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
             gap: 12px; padding: 16px; }
-    .card { background: #1c1c1c; border: 2px solid #333; border-radius: 10px;
+    .card { position: relative; background: #1c1c1c; border: 2px solid #333; border-radius: 10px;
             overflow: hidden; cursor: pointer; }
     .card.active { border-color: #4ea1ff; }
     .card.yes { border-color: #3d9a5f; }
     .card.no { border-color: #b55252; }
     .card img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #000; display: block; }
+    .card.picked { outline: 2px solid #4ea1ff; outline-offset: -2px; }
+    .pick-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 1;
+                display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
+                background: rgba(17, 17, 17, 0.72); cursor: pointer; user-select: none;
+                opacity: 0; pointer-events: none; transition: opacity 0.12s ease; }
+    .card:hover .pick-bar, .card.picked .pick-bar { opacity: 1; pointer-events: auto; }
+    .card.picked .pick-bar { background: rgba(30, 58, 95, 0.86); }
+    .pick-bar .pick { width: 18px; height: 18px; margin: 0; pointer-events: none; }
+    .pick-bar span { color: #ccc; font-size: 12px; }
     .meta { padding: 8px 10px 10px; }
     .title { font-size: 14px; line-height: 1.35; height: 2.7em; overflow: hidden; }
     .sub { color: #aaa; font-size: 12px; margin-top: 4px; }
+    .meta, .title, .sub, td, th { user-select: text; }
+    .title, .sub, td { cursor: text; }
     .help { color: #aaa; font-size: 12px; }
     #empty, #searchEmpty, #runEmpty { padding: 40px; text-align: center; color: #aaa; }
     #searchJobStatus, #reviewJobStatus { color: #8cbcff; }
@@ -182,7 +194,13 @@ REVIEW_PAGE = """<!DOCTYPE html>
       <button id="nextPage">下一页</button>
       <button id="downloadBtn">下载已标记</button>
       <button id="loginBtn">登录</button>
-      <span class="help">Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
+      <button id="selectPageBtn" type="button">全选本页</button>
+      <button id="selectFilteredBtn" type="button">全选当前筛选</button>
+      <button id="clearSelectBtn" type="button">取消选择</button>
+      <button id="batchYesBtn" type="button">批量下载</button>
+      <button id="batchNoBtn" type="button">批量不下</button>
+      <span id="selectedCount" class="help">已选 0 条</span>
+      <span class="help">点上方选中行勾选 · Shift 连选 · Ctrl 多选 · Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
     </div>
     <div class="view-bar">
       <div>
@@ -198,7 +216,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
     <div id="empty" hidden>没有符合条件的视频</div>
   </section>
   <script>
-    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0, jobStatus: "idle", coverStatus: "idle", jobError: "", view: "search" };
+    const state = { items: [], index: 0, offset: 0, limit: 60, total: 0, jobStatus: "idle", coverStatus: "idle", jobError: "", view: "search", selected: new Set(), selectAnchorId: "" };
     const grid = document.getElementById("grid");
     const empty = document.getElementById("empty");
     const jobButtons = ["collectBtn", "downloadBtn", "loginBtn"];
@@ -305,6 +323,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
       const reviewLog = document.getElementById("reviewJobLog");
       reviewLog.hidden = !reviewVisible;
       reviewLog.textContent = reviewVisible ? (job.logs || []).join("\\n") : "";
+      updateBatchBar();
       const qrBox = document.getElementById("qrBox");
       if (job.kind === "login" && job.qr_ready && job.status === "running") {
         qrBox.style.display = "flex";
@@ -365,20 +384,83 @@ REVIEW_PAGE = """<!DOCTYPE html>
       grid.style.gridTemplateColumns = `repeat(auto-fill, minmax(${size}px, 1fr))`;
     }
 
-    async function loadPage() {
-      const isDownload = document.getElementById("downloadFilter").value;
-      const month = document.getElementById("monthFilter").value;
-      const keyword = document.getElementById("keywordFilter").value;
-      const query = document.getElementById("query").value.trim();
-      const params = new URLSearchParams({
-        is_download: isDownload, month, keyword, q: query, offset: String(state.offset), limit: String(state.limit)
+    function currentFilterParams(extra) {
+      return new URLSearchParams({
+        is_download: document.getElementById("downloadFilter").value,
+        month: document.getElementById("monthFilter").value,
+        keyword: document.getElementById("keywordFilter").value,
+        q: document.getElementById("query").value.trim(),
+        ...extra
+      });
+    }
+
+    function clearSelection() {
+      state.selected = new Set();
+      state.selectAnchorId = "";
+      updateBatchBar();
+    }
+
+    function toggleSelected(videoId) {
+      if (state.selected.has(videoId)) state.selected.delete(videoId);
+      else state.selected.add(videoId);
+    }
+
+    function applyPick(index, event) {
+      const item = state.items[index];
+      if (!item) return;
+      if (event.shiftKey) {
+        const anchorIndex = state.items.findIndex(row => row.video_id === state.selectAnchorId);
+        const start = anchorIndex >= 0 ? anchorIndex : index;
+        const from = Math.min(start, index);
+        const to = Math.max(start, index);
+        for (let current = from; current <= to; current += 1) {
+          state.selected.add(state.items[current].video_id);
+        }
+      } else {
+        toggleSelected(item.video_id);
+        state.selectAnchorId = item.video_id;
+      }
+      setActive(index);
+      render();
+    }
+
+    function updateBatchBar() {
+      const count = state.selected.size;
+      document.getElementById("selectedCount").textContent = `已选 ${count} 条`;
+      document.getElementById("clearSelectBtn").disabled = count === 0;
+      const blocked = state.jobStatus === "running";
+      document.getElementById("batchYesBtn").disabled = count === 0 || blocked;
+      document.getElementById("batchNoBtn").disabled = count === 0 || blocked;
+      document.getElementById("selectPageBtn").disabled = blocked;
+      document.getElementById("selectFilteredBtn").disabled = blocked;
+    }
+
+    async function loadPage(keepSelection) {
+      const params = currentFilterParams({
+        offset: String(state.offset), limit: String(state.limit)
       });
       const data = await fetch("/api/videos?" + params.toString()).then(r => r.json());
+      const previousId = keepSelection && state.items[state.index]
+        ? state.items[state.index].video_id
+        : "";
       state.items = data.items;
       state.total = data.total;
-      state.index = 0;
+      const nextIndex = previousId
+        ? state.items.findIndex(item => item.video_id === previousId)
+        : -1;
+      state.index = nextIndex >= 0 ? nextIndex : 0;
+      if (!keepSelection) clearSelection();
       render();
       await loadSummary();
+    }
+
+    function setActive(index) {
+      state.index = index;
+      [...grid.children].forEach((card, current) => {
+        card.classList.toggle("active", current === index);
+      });
+      const active = grid.children[index];
+      if (active) active.scrollIntoView({ block: "nearest" });
     }
 
     function render() {
@@ -386,9 +468,15 @@ REVIEW_PAGE = """<!DOCTYPE html>
       empty.hidden = state.items.length > 0;
       state.items.forEach((item, index) => {
         const card = document.createElement("article");
+        const picked = state.selected.has(item.video_id);
         card.className = "card" + (index === state.index ? " active" : "") +
+          (picked ? " picked" : "") +
           (item.is_download === "1" ? " yes" : item.is_download === "0" ? " no" : "");
         card.innerHTML = `
+          <div class="pick-bar">
+            <input class="pick" type="checkbox" tabindex="-1" ${picked ? "checked" : ""}>
+            <span>选择</span>
+          </div>
           <img src="${item.cover_src}" alt="">
           <div class="meta">
             <div class="title">${escapeHtml(item.title || item.video_id)}</div>
@@ -396,9 +484,31 @@ REVIEW_PAGE = """<!DOCTYPE html>
               · ${escapeHtml(item.is_download || "pending")}${item.relevance ? " · " + item.relevance : ""}
               ${item.has_download === "1" ? " · 已下载" : ""}</div>
           </div>`;
-        card.onclick = () => { state.index = index; render(); };
+        const pickBar = card.querySelector(".pick-bar");
+        pickBar.onmousedown = event => {
+          if (event.shiftKey) event.preventDefault();
+        };
+        pickBar.onclick = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          applyPick(index, event);
+        };
+        card.onmousedown = event => {
+          if (event.shiftKey) event.preventDefault();
+        };
+        card.onclick = event => {
+          if (event.shiftKey || event.ctrlKey || event.metaKey) {
+            event.preventDefault();
+            applyPick(index, event);
+            return;
+          }
+          const selectedText = window.getSelection();
+          if (selectedText && selectedText.toString()) return;
+          setActive(index);
+        };
         grid.appendChild(card);
       });
+      updateBatchBar();
       const active = grid.children[state.index];
       if (active) active.scrollIntoView({ block: "nearest" });
     }
@@ -427,6 +537,26 @@ REVIEW_PAGE = """<!DOCTYPE html>
         render();
       }
       await loadSummary();
+    }
+
+    async function batchReview(isDownload) {
+      if (!state.selected.size) return;
+      const response = await fetch("/api/review/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          video_ids: [...state.selected],
+          is_download: isDownload
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        state.jobError = data.error || "批量审核失败";
+        document.getElementById("reviewJobStatus").textContent = state.jobError;
+        return;
+      }
+      clearSelection();
+      await loadPage();
     }
 
     async function startJob(path, payload) {
@@ -465,6 +595,23 @@ REVIEW_PAGE = """<!DOCTYPE html>
     document.getElementById("nextPage").onclick = () => {
       if (state.offset + state.limit < state.total) { state.offset += state.limit; loadPage(); }
     };
+    document.getElementById("selectPageBtn").onclick = () => {
+      state.items.forEach(item => state.selected.add(item.video_id));
+      if (state.items[0]) state.selectAnchorId = state.items[0].video_id;
+      render();
+    };
+    document.getElementById("selectFilteredBtn").onclick = async () => {
+      const params = currentFilterParams({ ids: "1" });
+      const data = await fetch("/api/videos?" + params.toString()).then(r => r.json());
+      (data.ids || []).forEach(videoId => state.selected.add(videoId));
+      render();
+    };
+    document.getElementById("clearSelectBtn").onclick = () => {
+      clearSelection();
+      render();
+    };
+    document.getElementById("batchYesBtn").onclick = () => batchReview("1");
+    document.getElementById("batchNoBtn").onclick = () => batchReview("0");
     document.getElementById("collectBtn").onclick = () => {
       const keywords = document.getElementById("collectKeywords").value
         .split(/[,，]/).map(item => item.trim()).filter(Boolean);
@@ -480,9 +627,9 @@ REVIEW_PAGE = """<!DOCTYPE html>
       if (state.view !== "review") return;
       if (event.target.matches("input, select, textarea")) return;
       if (event.key === "ArrowRight" || event.key === "j") {
-        state.index = Math.min(state.items.length - 1, state.index + 1); render();
+        setActive(Math.min(state.items.length - 1, state.index + 1));
       } else if (event.key === "ArrowLeft" || event.key === "k") {
-        state.index = Math.max(0, state.index - 1); render();
+        setActive(Math.max(0, state.index - 1));
       } else if (event.key === "y" || event.key === "Y") {
         review({ is_download: "1" });
       } else if (event.key === "n" || event.key === "N") {
@@ -509,7 +656,10 @@ REVIEW_PAGE = """<!DOCTYPE html>
         await loadSearches();
       }
       if ((job.covers || {}).status === "running" && state.view === "review") {
-        await loadPage();
+        const selectedText = window.getSelection();
+        if (!(selectedText && selectedText.toString())) {
+          await loadPage(true);
+        }
       }
       if (previous === "running" && job.status !== "running") {
         await loadWorkbench();
@@ -707,6 +857,29 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
                     return
                 self._json(200, _video_payload(video))
                 return
+            if parsed.path == "/api/review/batch":
+                if runner.is_running() and runner.snapshot().kind != "login":
+                    self._json(409, {"error": "当前任务还在运行，完成后再审核"})
+                    return
+                video_ids = payload.get("video_ids") or []
+                if not isinstance(video_ids, list):
+                    self._json(400, {"error": "video_ids must be a list"})
+                    return
+                is_download = str(payload.get("is_download") or "")
+                if is_download not in {"0", "1"}:
+                    self._json(400, {"error": "is_download must be 0 or 1"})
+                    return
+                try:
+                    updated = update_videos_download(
+                        task_path,
+                        [str(video_id) for video_id in video_ids],
+                        is_download,
+                    )
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                self._json(200, {"updated": updated})
+                return
             if parsed.path == "/api/covers/ensure":
                 runner.ensure_covers()
                 self._json(200, runner.public_state())
@@ -887,6 +1060,11 @@ def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, obje
         if text and text not in haystack:
             continue
         filtered.append(video)
+    if _first(query, "ids") == "1":
+        return {
+            "total": len(filtered),
+            "ids": [video.video_id for video in filtered],
+        }
     page = filtered[offset : offset + limit]
     return {
         "total": len(filtered),

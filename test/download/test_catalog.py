@@ -1608,6 +1608,9 @@ def test_workbench_opens_empty_task_folder(tmp_path: Path):
         assert "注意：B站检索结果不稳定" in page
         assert "searchJobLog" in page and "reviewJobLog" in page
         assert "coversBtn" not in page
+        assert "批量下载" in page and "全选本页" in page
+        assert "pick-bar" in page and "Shift 连选" in page and "Ctrl 多选" in page
+        assert ".card:hover .pick-bar" in page
         assert (task / "catalog.sqlite").is_file()
     finally:
         server.shutdown()
@@ -1810,10 +1813,45 @@ def test_review_server_updates_is_download(tmp_path: Path):
         assert updated["is_download"] == "1"
         loaded, _ = load_catalog(task)
         assert loaded[0].is_download == IS_DOWNLOAD_YES
+        ids = json.loads(urlopen(f"{base}/api/videos?is_download=1&ids=1").read())
+        assert ids["ids"] == ["BV1aa"]
         page = urlopen(f"{base}/").read().decode("utf-8")
         assert "系列下载工作台" in page
         workbench = json.loads(urlopen(f"{base}/api/workbench").read())
         assert workbench["job"]["status"] == "idle"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_review_server_batch_updates_download_flags(tmp_path: Path):
+    import json
+    from urllib.request import Request, urlopen
+
+    from lovely_utils.download.review import serve_review
+
+    task = tmp_path / "婴儿"
+    save_catalog(task, [_cover_video("BV1aa"), _cover_video("BV1bb")], [])
+    server = serve_review(task, port=0, open_browser=False, auto_covers=False)
+    try:
+        base = server.review_url.rstrip("/")
+        ids = json.loads(urlopen(f"{base}/api/videos?is_download=pending&ids=1").read())
+        assert ids["ids"] == ["BV1aa", "BV1bb"]
+        request = Request(
+            f"{base}/api/review/batch",
+            data=json.dumps(
+                {"video_ids": ["BV1aa", "BV1bb"], "is_download": "0"}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        result = json.loads(urlopen(request).read())
+        assert result["updated"] == 2
+        loaded, _ = load_catalog(task)
+        assert {row.video_id: row.is_download for row in loaded} == {
+            "BV1aa": IS_DOWNLOAD_NO,
+            "BV1bb": IS_DOWNLOAD_NO,
+        }
     finally:
         server.shutdown()
         server.server_close()
