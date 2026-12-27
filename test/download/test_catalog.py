@@ -1766,6 +1766,54 @@ def test_fill_task_covers_downloads_in_parallel(
     assert active["max"] == 2
 
 
+def test_review_server_sorts_videos_by_author(tmp_path: Path):
+    import json
+    from urllib.request import urlopen
+
+    from lovely_utils.download.review import serve_review
+
+    task = tmp_path / "婴儿"
+    zhang_new = _cover_video("BV1zhang2")
+    zhang_new.author = "张三"
+    zhang_new.pubdate = "2026-10-20 12:00:00"
+    zhou = _cover_video("BV1zhou")
+    zhou.author = "周杰伦"
+    zhou.pubdate = "2026-10-18 12:00:00"
+    zhang_old = _cover_video("BV1zhang1")
+    zhang_old.author = "张三"
+    zhang_old.pubdate = "2026-10-10 12:00:00"
+    blank = _cover_video("BV1blank")
+    blank.author = "  "
+    blank.pubdate = "2026-10-01 12:00:00"
+    save_catalog(task, [zhou, zhang_old, blank, zhang_new], [])
+
+    server = serve_review(task, port=0, open_browser=False, auto_covers=False)
+    try:
+        base = server.review_url.rstrip("/")
+        by_author = json.loads(urlopen(f"{base}/api/videos?is_download=pending").read())
+        assert [item["video_id"] for item in by_author["items"]] == [
+            "BV1zhang2",
+            "BV1zhang1",
+            "BV1zhou",
+            "BV1blank",
+        ]
+        by_pubdate = json.loads(
+            urlopen(f"{base}/api/videos?is_download=pending&sort=pubdate").read()
+        )
+        assert [item["video_id"] for item in by_pubdate["items"]] == [
+            "BV1blank",
+            "BV1zhang1",
+            "BV1zhou",
+            "BV1zhang2",
+        ]
+        page = urlopen(f"{base}/").read().decode("utf-8")
+        assert "排序：UP主" in page
+        assert "排序：发布时间" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_review_server_updates_is_download(tmp_path: Path):
     import json
     from urllib.parse import quote
@@ -1838,7 +1886,7 @@ def test_review_server_batch_updates_download_flags(tmp_path: Path):
     try:
         base = server.review_url.rstrip("/")
         ids = json.loads(urlopen(f"{base}/api/videos?is_download=pending&ids=1").read())
-        assert ids["ids"] == ["BV1aa", "BV1bb"]
+        assert ids["ids"] == ["BV1bb", "BV1aa"]
         request = Request(
             f"{base}/api/review/batch",
             data=json.dumps(

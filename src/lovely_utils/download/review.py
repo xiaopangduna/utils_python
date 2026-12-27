@@ -9,7 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .catalog import SEARCH_SPLIT
+from pypinyin import lazy_pinyin
+
+from .catalog import SEARCH_SPLIT, VideoRow
 from .covers import cover_file_for
 from .jobs import JobBusyError, JobRunner, session_status
 from .store import (
@@ -183,6 +185,10 @@ REVIEW_PAGE = """<!DOCTYPE html>
       </select>
       <select id="monthFilter"><option value="">全部月份</option></select>
       <select id="keywordFilter"><option value="">全部关键词</option></select>
+      <select id="sortFilter">
+        <option value="author" selected>排序：UP主</option>
+        <option value="pubdate">排序：发布时间</option>
+      </select>
       <select id="cardSize">
         <option value="240">小卡片</option>
         <option value="320" selected>中卡片</option>
@@ -389,6 +395,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
         is_download: document.getElementById("downloadFilter").value,
         month: document.getElementById("monthFilter").value,
         keyword: document.getElementById("keywordFilter").value,
+        sort: document.getElementById("sortFilter").value,
         q: document.getElementById("query").value.trim(),
         ...extra
       });
@@ -586,6 +593,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
     document.getElementById("downloadFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("monthFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("keywordFilter").onchange = () => { state.offset = 0; loadPage(); };
+    document.getElementById("sortFilter").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("cardSize").onchange = applyCardSize;
     document.getElementById("query").onchange = () => { state.offset = 0; loadPage(); };
     document.getElementById("prevPage").onclick = () => {
@@ -1059,6 +1067,7 @@ def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, obje
         if text and text not in haystack:
             continue
         filtered.append(video)
+    _sort_videos(filtered, _first(query, "sort") or "author")
     if _first(query, "ids") == "1":
         return {
             "total": len(filtered),
@@ -1071,6 +1080,22 @@ def _list_videos(task_path: Path, query: dict[str, list[str]]) -> dict[str, obje
         "limit": limit,
         "items": [_video_payload(video) for video in page],
     }
+
+
+def _sort_videos(videos: list[VideoRow], sort: str) -> None:
+    """Sort review videos in place by publish time or by author."""
+    if sort == "pubdate":
+        videos.sort(key=lambda video: (video.pubdate, video.platform, video.video_id))
+        return
+    videos.sort(key=lambda video: (video.pubdate, video.video_id), reverse=True)
+    videos.sort(key=_author_group_key)
+
+
+def _author_group_key(video: VideoRow) -> tuple[int, str, str]:
+    """Group videos by author, with blank names last and Chinese names in pinyin."""
+    author = video.author.strip()
+    pinyin = "".join(lazy_pinyin(author)).casefold()
+    return (1 if not author else 0, pinyin, author.casefold())
 
 
 def _video_payload(video) -> dict[str, str]:
