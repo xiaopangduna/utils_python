@@ -195,7 +195,6 @@ REVIEW_PAGE = """<!DOCTYPE html>
         <option value="420">大卡片</option>
       </select>
       <input id="query" placeholder="搜索标题 / BV号 / 作者">
-      <a href="/compare" style="color:#8cbcff">尺寸对照</a>
       <button id="prevPage">上一页</button>
       <button id="nextPage">下一页</button>
       <button id="downloadBtn">下载已标记</button>
@@ -685,49 +684,6 @@ REVIEW_PAGE = """<!DOCTYPE html>
 </html>
 """
 
-COMPARE_PAGE = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <title>封面尺寸对照</title>
-  <style>
-    body { margin: 0; font-family: sans-serif; background: #111; color: #eee; }
-    header { padding: 16px; border-bottom: 1px solid #333; }
-    a { color: #8cbcff; }
-    .row { padding: 16px; border-bottom: 1px solid #222; }
-    .sizes { display: grid; grid-template-columns: repeat(3, minmax(240px, 1fr)); gap: 12px; }
-    img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #000; }
-    .label { color: #aaa; font-size: 13px; margin: 6px 0 10px; }
-  </style>
-</head>
-<body>
-  <header>
-    <a href="/">返回工作台</a>
-    <strong> 同一封面三种尺寸：320 / 672 / 1280</strong>
-  </header>
-  <div id="rows"></div>
-  <script>
-    fetch("/api/compare").then(r => r.json()).then(data => {
-      const root = document.getElementById("rows");
-      data.items.forEach(item => {
-        const row = document.createElement("section");
-        row.className = "row";
-        row.innerHTML = `<div>${item.video_id} · ${item.title}</div>
-          <div class="sizes">
-            ${["320", "672", "1280"].map(size => `
-              <div>
-                <div class="label">${size}w · ${item.sizes[size].width}x${item.sizes[size].height} · ${item.sizes[size].kb} KB</div>
-                <img src="${item.sizes[size].src}" alt="${size}">
-              </div>`).join("")}
-          </div>`;
-        root.appendChild(row);
-      });
-    });
-  </script>
-</body>
-</html>
-"""
-
 
 def serve_review(
     task_path: Path,
@@ -812,17 +768,6 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
             if parsed.path == "/api/collect-runs":
                 self._json(200, _list_collect_runs(task_path))
                 return
-            if parsed.path == "/compare":
-                self._send(
-                    200, COMPARE_PAGE.encode("utf-8"), "text/html; charset=utf-8"
-                )
-                return
-            if parsed.path == "/api/compare":
-                self._json(200, _compare_items(task_path))
-                return
-            if parsed.path.startswith("/compare-covers/"):
-                self._send_compare_cover(parsed.path)
-                return
             if parsed.path == "/login-qr.png":
                 qr_path = runner.qr_path
                 if not qr_path.is_file():
@@ -903,20 +848,6 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
                 self._json(404, {"error": "not found"})
                 return
             self._json(200, runner.public_state())
-
-        def _send_compare_cover(self, path: str) -> None:
-            parts = Path(path).parts
-            if len(parts) < 4:
-                self._json(404, {"error": "cover not found"})
-                return
-            size, filename = parts[-2], parts[-1]
-            cover_path = (
-                cover_dir_for(task_path).parent / "cover-compare" / size / filename
-            )
-            if not cover_path.is_file():
-                self._json(404, {"error": "cover not found"})
-                return
-            self._send(200, cover_path.read_bytes(), "image/jpeg")
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -1142,49 +1073,6 @@ def _catalog_filters(task_path: Path) -> dict[str, object]:
         "keywords": keywords,
         "default_month": default_month,
     }
-
-
-def _compare_items(task_path: Path) -> dict[str, object]:
-    compare_dir = cover_dir_for(task_path).parent / "cover-compare"
-    videos, _ = load_catalog(task_path)
-    by_id = {video.video_id: video for video in videos}
-    items = []
-    sample_dir = compare_dir / "672"
-    if not sample_dir.is_dir():
-        return {"items": []}
-    for cover_path in sorted(sample_dir.glob("*.jpg")):
-        video = by_id.get(cover_path.stem)
-        sizes = {}
-        for size in ("320", "672", "1280"):
-            path = compare_dir / size / cover_path.name
-            width, height, kb = _image_info(path)
-            sizes[size] = {
-                "src": f"/compare-covers/{size}/{cover_path.name}",
-                "width": width,
-                "height": height,
-                "kb": kb,
-            }
-        items.append(
-            {
-                "video_id": cover_path.stem,
-                "title": video.title if video is not None else cover_path.stem,
-                "sizes": sizes,
-            }
-        )
-    return {"items": items}
-
-
-def _image_info(path: Path) -> tuple[int, int, float]:
-    if not path.is_file():
-        return 0, 0, 0.0
-    try:
-        from PIL import Image
-
-        with Image.open(path) as image:
-            width, height = image.size
-    except OSError:
-        width, height = 0, 0
-    return width, height, round(path.stat().st_size / 1024, 1)
 
 
 def _first(query: dict[str, list[str]], key: str) -> str:

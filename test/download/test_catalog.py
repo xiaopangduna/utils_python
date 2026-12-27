@@ -1768,6 +1768,7 @@ def test_fill_task_covers_downloads_in_parallel(
 
 def test_review_server_sorts_videos_by_author(tmp_path: Path):
     import json
+    from urllib.error import HTTPError
     from urllib.request import urlopen
 
     from lovely_utils.download.review import serve_review
@@ -1809,6 +1810,13 @@ def test_review_server_sorts_videos_by_author(tmp_path: Path):
         page = urlopen(f"{base}/").read().decode("utf-8")
         assert "排序：UP主" in page
         assert "排序：发布时间" in page
+        assert "尺寸对照" not in page
+        assert "/compare" not in page
+        try:
+            urlopen(f"{base}/compare")
+            raise AssertionError("compare page should be gone")
+        except HTTPError as exc:
+            assert exc.code == 404
     finally:
         server.shutdown()
         server.server_close()
