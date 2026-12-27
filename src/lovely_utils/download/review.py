@@ -197,10 +197,10 @@ REVIEW_PAGE = """<!DOCTYPE html>
       <button id="selectPageBtn" type="button">全选本页</button>
       <button id="selectFilteredBtn" type="button">全选当前筛选</button>
       <button id="clearSelectBtn" type="button">取消选择</button>
-      <button id="batchYesBtn" type="button">批量下载</button>
-      <button id="batchNoBtn" type="button">批量不下</button>
+      <button id="batchYesBtn" type="button">下载</button>
+      <button id="batchNoBtn" type="button">不下</button>
       <span id="selectedCount" class="help">已选 0 条</span>
-      <span class="help">点上方选中行勾选 · Shift 连选 · Ctrl 多选 · Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
+      <span class="help">点卡片高亮 · 点选中栏勾选 · Shift 连选 · Ctrl 跨图选择 · Y 下载 · N 不下 · 1-5 相关分 · ←/→ 切换 · Enter 打开视频</span>
     </div>
     <div class="view-bar">
       <div>
@@ -493,15 +493,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
           event.stopPropagation();
           applyPick(index, event);
         };
-        card.onmousedown = event => {
-          if (event.shiftKey) event.preventDefault();
-        };
-        card.onclick = event => {
-          if (event.shiftKey || event.ctrlKey || event.metaKey) {
-            event.preventDefault();
-            applyPick(index, event);
-            return;
-          }
+        card.onclick = () => {
           const selectedText = window.getSelection();
           if (selectedText && selectedText.toString()) return;
           setActive(index);
@@ -540,7 +532,14 @@ REVIEW_PAGE = """<!DOCTYPE html>
     }
 
     async function batchReview(isDownload) {
-      if (!state.selected.size) return;
+      if (!state.selected.size) {
+        document.getElementById("reviewJobStatus").textContent = "先勾选再按 Y 下载或 N 不下";
+        return;
+      }
+      if (state.jobStatus === "running") {
+        document.getElementById("reviewJobStatus").textContent = "当前任务还在运行，完成后再审核";
+        return;
+      }
       const response = await fetch("/api/review/batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -631,9 +630,9 @@ REVIEW_PAGE = """<!DOCTYPE html>
       } else if (event.key === "ArrowLeft" || event.key === "k") {
         setActive(Math.max(0, state.index - 1));
       } else if (event.key === "y" || event.key === "Y") {
-        review({ is_download: "1" });
+        batchReview("1");
       } else if (event.key === "n" || event.key === "N") {
-        review({ is_download: "0" });
+        batchReview("0");
       } else if ("12345".includes(event.key)) {
         review({ relevance: event.key });
       } else if (event.key === "Enter" && state.items[state.index]) {

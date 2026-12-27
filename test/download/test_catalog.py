@@ -1608,8 +1608,10 @@ def test_workbench_opens_empty_task_folder(tmp_path: Path):
         assert "注意：B站检索结果不稳定" in page
         assert "searchJobLog" in page and "reviewJobLog" in page
         assert "coversBtn" not in page
-        assert "批量下载" in page and "全选本页" in page
-        assert "pick-bar" in page and "Shift 连选" in page and "Ctrl 多选" in page
+        assert "全选本页" in page and 'id="batchYesBtn"' in page
+        assert "pick-bar" in page and "Shift 连选" in page and "Ctrl 跨图选择" in page
+        assert "点卡片高亮" in page
+        assert "先勾选再按 Y 下载或 N 不下" in page
         assert ".card:hover .pick-bar" in page
         assert (task / "catalog.sqlite").is_file()
     finally:
