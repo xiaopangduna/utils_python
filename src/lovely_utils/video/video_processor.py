@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tools for reading videos and writing image sequences."""
 
+import functools
 import hashlib
 import io
 import os
@@ -21,6 +22,9 @@ from PIL import Image
 
 PHASH_BITS = 64
 _PROBE_CHUNK = 256
+_FFMPEG_VERSION_RE = re.compile(r"ffmpeg version (?:n)?(\d+)\.(\d+)")
+# -fps_mode replaced -vsync in FFmpeg 5.1.
+_FPS_MODE_MIN_VERSION = (5, 1)
 
 # Directories are scanned one level deep by suffix. An explicit file is accepted as-is.
 VIDEO_SUFFIXES = frozenset(
@@ -133,6 +137,49 @@ def allocate_output_dir_names(videos: list[Path]) -> list[str]:
         used.add(name)
         names.append(name)
     return names
+
+
+def _ffmpeg_version_numbers(version_text: str) -> tuple[int, int] | None:
+    """Parse ``major.minor`` from ``ffmpeg -version`` output.
+
+    Returns None for unnumbered builds such as git snapshots.
+    """
+    first_line = version_text.splitlines()[0] if version_text else ""
+    match = _FFMPEG_VERSION_RE.search(first_line)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def passthrough_frame_sync_args(version_text: str | None = None) -> list[str]:
+    """Return ffmpeg arguments that keep every decoded frame.
+
+    FFmpeg 5.1 introduced ``-fps_mode``. Older builds, including Ubuntu 22.04's
+    4.4, only accept ``-vsync``. Unnumbered git snapshots are treated as current
+    and use ``-fps_mode``.
+
+    Args:
+        version_text: Optional ``ffmpeg -version`` text. When omitted, the
+            installed ffmpeg is queried once and the result is reused.
+    """
+    if version_text is None:
+        return list(_installed_passthrough_frame_sync_args())
+    version = _ffmpeg_version_numbers(version_text)
+    if version is None or version >= _FPS_MODE_MIN_VERSION:
+        return ["-fps_mode", "passthrough"]
+    return ["-vsync", "0"]
+
+
+@functools.lru_cache(maxsize=1)
+def _installed_passthrough_frame_sync_args() -> tuple[str, ...]:
+    completed = subprocess.run(
+        ["ffmpeg", "-version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    version_text = completed.stdout or completed.stderr
+    return tuple(passthrough_frame_sync_args(version_text))
 
 
 def _container_frame_count(path_video: str) -> int:
@@ -398,8 +445,7 @@ class VideoProcessor(object):
             path_video,
             "-map",
             "0:v:0",
-            "-fps_mode",
-            "passthrough",
+            *passthrough_frame_sync_args(),
             "-q:v",
             "2",
             "-start_number",

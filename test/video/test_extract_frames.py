@@ -11,6 +11,7 @@ from lovely_utils.video.video_processor import (
     allocate_output_dir_names,
     collect_video_files,
     deduplicate_frames,
+    passthrough_frame_sync_args,
 )
 
 runner = CliRunner()
@@ -31,6 +32,28 @@ def _write_sample_video(path: Path, frame_count: int = 10) -> None:
             writer.write(frame)
     finally:
         writer.release()
+
+
+@pytest.mark.parametrize(
+    ("version_text", "expected"),
+    [
+        (
+            "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021",
+            ["-vsync", "0"],
+        ),
+        ("ffmpeg version 5.0.1 Copyright (c) 2000-2022", ["-vsync", "0"]),
+        ("ffmpeg version 5.1.4 Copyright (c) 2000-2023", ["-fps_mode", "passthrough"]),
+        ("ffmpeg version n6.1.1 Copyright (c) 2000-2023", ["-fps_mode", "passthrough"]),
+        (
+            "ffmpeg version N-109522-gjanedoe Copyright (c) 2000-2023",
+            ["-fps_mode", "passthrough"],
+        ),
+    ],
+)
+def test_passthrough_frame_sync_args_follow_ffmpeg_version(
+    version_text: str, expected: list[str]
+):
+    assert passthrough_frame_sync_args(version_text) == expected
 
 
 def test_extract_frame_from_video_saves_every_nth_frame(tmp_path: Path):
