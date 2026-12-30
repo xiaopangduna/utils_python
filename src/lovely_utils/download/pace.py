@@ -9,6 +9,7 @@ StatusCallback = Callable[[str], None]
 Sleeper = Callable[[float], None]
 
 PAGE_DELAY_SECONDS = 3.0
+UP_ARCHIVE_PAGE_DELAY_SECONDS = 15.0
 SEARCH_DELAY_SECONDS = 5.0
 KEYWORD_DELAY_SECONDS = 8.0
 COVER_DELAY_SECONDS = 1.0

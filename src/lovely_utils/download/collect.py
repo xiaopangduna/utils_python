@@ -1,4 +1,4 @@
-"""Collect keyword search hits into a series catalog by date window."""
+"""Collect keyword or uploader search hits into a series catalog."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .bilibili.space import AmbiguousUploaderError, BilibiliUploaderClient, Uploader
 from .catalog import (
     CATALOG_TZ,
     COLLECT_RUN_DONE,
@@ -21,6 +22,7 @@ from .catalog import (
     SEARCH_TRUNCATED,
     SUPPORTED_COLLECT_PLATFORMS,
     RangeSearcher,
+    SearchHit,
     SearchRangeResult,
     SearchRow,
     VideoRow,
@@ -169,6 +171,294 @@ def collect_videos(
             error=str(exc),
         )
         raise
+
+
+def collect_uploaders(
+    task_path: Path,
+    queries: list[str],
+    client: BilibiliUploaderClient,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    today: date | None = None,
+    on_status: StatusCallback | None = None,
+    search_delay: float = SEARCH_DELAY_SECONDS,
+    keyword_delay: float = KEYWORD_DELAY_SECONDS,
+    sleeper: Sleeper | None = None,
+) -> CollectResult:
+    """Resolve each uploader and merge their uploads into ``task_path``.
+
+    Dates are optional. When both are omitted, every public upload is
+    collected. An unbounded or still-open window is stored as ``partial``.
+    Recollecting an unbounded window skips the uploader when the live upload
+    count still matches the stored total.
+
+    Raises:
+        ValueError: Queries are empty, the platform is unsupported, only one
+            date is given, or the date range is inverted.
+        AmbiguousUploaderError: A name matched zero or several accounts.
+    """
+    cleaned_queries = _clean_keywords(
+        queries, empty_message="At least one uploader is required"
+    )
+    if client.platform not in SUPPORTED_COLLECT_PLATFORMS:
+        raise ValueError(f"Collect is not supported for platform: {client.platform}")
+    if (date_from is None) != (date_to is None):
+        raise ValueError("Uploader collect needs both dates, or neither date")
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise ValueError(f"Start date {date_from} is after end date {date_to}")
+
+    resolved: list[Uploader] = []
+    seen_mids: set[str] = set()
+    for query in cleaned_queries:
+        uploader = client.resolve(query)
+        if uploader.mid in seen_mids:
+            continue
+        seen_mids.add(uploader.mid)
+        resolved.append(uploader)
+
+    from_text = date_from.isoformat() if date_from is not None else ""
+    to_text = date_to.isoformat() if date_to is not None else ""
+    task_path = prepare_task(task_path, create=True)
+    fail_interrupted_collect_runs(task_path)
+    run_id = start_collect_run(
+        task_path,
+        [uploader.keyword for uploader in resolved],
+        from_text,
+        to_text,
+        platform=client.platform,
+    )
+    try:
+        videos, searches = load_catalog(task_path)
+        video_index = {row.key: row for row in videos}
+        search_index = {row.key: row for row in searches}
+        cover_dir = cover_dir_for(task_path)
+        result = CollectResult(task_path=task_path)
+        current_day = today or datetime.now(CATALOG_TZ).date()
+        searched_any = False
+
+        for index, uploader in enumerate(resolved):
+            if index > 0:
+                sleep_seconds(keyword_delay, sleeper)
+            searched_any = _collect_one_uploader(
+                task_path=task_path,
+                client=client,
+                uploader=uploader,
+                date_from=date_from,
+                date_to=date_to,
+                from_text=from_text,
+                to_text=to_text,
+                current_day=current_day,
+                video_index=video_index,
+                searches=searches,
+                search_index=search_index,
+                cover_dir=cover_dir,
+                result=result,
+                search_delay=search_delay,
+                sleeper=sleeper,
+                on_status=on_status,
+                searched_any=searched_any,
+            )
+
+        save_catalog(task_path, _sorted_videos(video_index), searches)
+        failed = result.failed
+        finish_collect_run(
+            task_path,
+            run_id,
+            status=COLLECT_RUN_FAILED if failed else COLLECT_RUN_DONE,
+            new_count=result.new_videos,
+            videos_total=len(video_index),
+            searched=result.searched,
+            skipped=result.skipped,
+            split=result.split,
+            truncated=result.truncated,
+            failed=failed,
+            error=f"{failed} uploaders failed" if failed else "",
+        )
+        return result
+    except Exception as exc:
+        videos, _ = load_catalog(task_path)
+        finish_collect_run(
+            task_path,
+            run_id,
+            status=COLLECT_RUN_FAILED,
+            videos_total=len(videos),
+            error=str(exc),
+        )
+        raise
+
+
+def _collect_one_uploader(
+    *,
+    task_path: Path,
+    client: BilibiliUploaderClient,
+    uploader: Uploader,
+    date_from: date | None,
+    date_to: date | None,
+    from_text: str,
+    to_text: str,
+    current_day: date,
+    video_index: dict[tuple[str, str], VideoRow],
+    searches: list[SearchRow],
+    search_index: dict[tuple[str, str, str, str], SearchRow],
+    cover_dir: Path,
+    result: CollectResult,
+    search_delay: float,
+    sleeper: Sleeper | None,
+    on_status: StatusCallback | None,
+    searched_any: bool,
+) -> bool:
+    keyword = uploader.keyword
+    label = _uploader_label(keyword, from_text, to_text)
+    key = (client.platform, keyword, from_text, to_text)
+    existing = search_index.get(key)
+    unbounded = date_from is None and date_to is None
+    if (
+        unbounded
+        and existing is not None
+        and existing.status in {SEARCH_DONE, SEARCH_PARTIAL, SEARCH_TRUNCATED}
+    ):
+        if searched_any:
+            sleep_seconds(search_delay, sleeper)
+        _emit(on_status, f"probe {label}")
+        try:
+            live_total = client.probe_total(uploader.mid)
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            result.failed += 1
+            row = SearchRow(
+                platform=client.platform,
+                keyword=keyword,
+                date_from=from_text,
+                date_to=to_text,
+                status=SEARCH_FAILED,
+                hit_count=existing.hit_count,
+                new_count=existing.new_count,
+                started_at=now_text(),
+                finished_at=now_text(),
+                error=str(exc),
+            )
+            _upsert_search(searches, search_index, row)
+            save_catalog(task_path, list(video_index.values()), searches)
+            _emit(on_status, f"failed {label}: {exc}")
+            return True
+        stored = _parse_hit_count(existing.hit_count)
+        if stored is not None and stored == live_total:
+            result.skipped += 1
+            _emit(on_status, f"skip {label}: count still {live_total}")
+            return True
+        _emit(
+            on_status,
+            f"recount {label}: stored {existing.hit_count or '?'}, live {live_total}",
+        )
+        searched_any = True
+
+    if searched_any:
+        sleep_seconds(search_delay, sleeper)
+    started_at = now_text()
+    _emit(on_status, f"search {label}")
+    added = 0
+    saved_hits = 0
+    new_keys: set[tuple[str, str]] = set()
+
+    def persist_page(hits: list[SearchHit], page: int, total: int) -> None:
+        nonlocal added, saved_hits
+        added = _merge_uploader_hits(hits, keyword, video_index, cover_dir, new_keys)
+        saved_hits = len(hits)
+        row = SearchRow(
+            platform=client.platform,
+            keyword=keyword,
+            date_from=from_text,
+            date_to=to_text,
+            status=SEARCH_PARTIAL,
+            hit_count=str(saved_hits),
+            new_count=str(added),
+            started_at=started_at,
+            finished_at=now_text(),
+        )
+        _upsert_search(searches, search_index, row)
+        save_catalog(task_path, _sorted_videos(video_index), searches)
+        _emit(
+            on_status,
+            f"page {page} {label}: hits {saved_hits}, new {added}, total {total}",
+        )
+
+    try:
+        hits, total = client.list_uploads(
+            uploader,
+            date_from,
+            date_to,
+            on_page=persist_page,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError, AmbiguousUploaderError) as exc:
+        result.failed += 1
+        row = SearchRow(
+            platform=client.platform,
+            keyword=keyword,
+            date_from=from_text,
+            date_to=to_text,
+            status=SEARCH_FAILED,
+            hit_count=str(saved_hits or (existing.hit_count if existing else "")),
+            new_count=str(added),
+            started_at=started_at,
+            finished_at=now_text(),
+            error=str(exc),
+        )
+        _upsert_search(searches, search_index, row)
+        save_catalog(task_path, _sorted_videos(video_index), searches)
+        _emit(on_status, f"failed {label}: {exc}")
+        return True
+
+    added = _merge_uploader_hits(hits, keyword, video_index, cover_dir, new_keys)
+
+    if unbounded or (date_to is not None and date_to >= current_day):
+        status = SEARCH_PARTIAL
+    else:
+        status = SEARCH_DONE
+    hit_count = total if unbounded else len(hits)
+    row = SearchRow(
+        platform=client.platform,
+        keyword=keyword,
+        date_from=from_text,
+        date_to=to_text,
+        status=status,
+        hit_count=str(hit_count),
+        new_count=str(added),
+        started_at=started_at,
+        finished_at=now_text(),
+    )
+    _upsert_search(searches, search_index, row)
+    result.searched += 1
+    result.new_videos += added
+    save_catalog(task_path, _sorted_videos(video_index), searches)
+    _emit(on_status, f"{status} {label}: hits {len(hits)}, new {added}")
+    return True
+
+
+def _merge_uploader_hits(
+    hits: list[SearchHit],
+    keyword: str,
+    video_index: dict[tuple[str, str], VideoRow],
+    cover_dir: Path,
+    new_keys: set[tuple[str, str]],
+) -> int:
+    """Merge uploader hits into ``video_index`` and return the new-row count."""
+    seen_at = now_text()
+    for hit in hits:
+        key = (hit.platform, hit.video_id)
+        current = video_index.get(key)
+        if current is None:
+            current = video_from_hit(hit, keyword, seen_at)
+            video_index[key] = current
+            new_keys.add(key)
+        else:
+            merge_video(current, hit, keyword)
+        attach_cached_cover(current, cover_dir)
+    return len(new_keys)
+
+
+def _uploader_label(keyword: str, date_from: str, date_to: str) -> str:
+    if not date_from and not date_to:
+        return f"{keyword} all"
+    return _window_label(keyword, date_from, date_to)
 
 
 def _collect_keyword(
@@ -631,7 +921,10 @@ def _parse_hit_count(value: str) -> int | None:
         return None
 
 
-def _clean_keywords(keywords: list[str]) -> list[str]:
+def _clean_keywords(
+    keywords: list[str],
+    empty_message: str = "At least one search keyword is required",
+) -> list[str]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in keywords:
@@ -641,7 +934,7 @@ def _clean_keywords(keywords: list[str]) -> list[str]:
         seen.add(keyword)
         cleaned.append(keyword)
     if not cleaned:
-        raise ValueError("At least one search keyword is required")
+        raise ValueError(empty_message)
     return cleaned
 
 

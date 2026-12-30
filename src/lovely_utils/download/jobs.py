@@ -11,8 +11,9 @@ from pathlib import Path
 from .bilibili.cookies import cookies_look_logged_in, default_cookies_path
 from .bilibili.login import ensure_bilibili_login
 from .bilibili.search import BilibiliSearcher
+from .bilibili.space import AmbiguousUploaderError, BilibiliUploaderClient
 from .catalog import CATALOG_TZ, parse_iso_date
-from .collect import collect_videos
+from .collect import collect_uploaders, collect_videos
 from .covers import fill_task_covers, missing_cover_count
 from .pace import (
     COVER_DELAY_SECONDS,
@@ -21,6 +22,7 @@ from .pace import (
     KEYWORD_DELAY_SECONDS,
     PAGE_DELAY_SECONDS,
     SEARCH_DELAY_SECONDS,
+    UP_ARCHIVE_PAGE_DELAY_SECONDS,
 )
 from .task import prepare_task, resolve_task_dir
 from .video_download import download_task_videos
@@ -127,45 +129,107 @@ class JobRunner:
         except JobBusyError:
             return None
 
+    def resolve_uploaders(self, queries: list[str]) -> dict[str, object]:
+        """Resolve uploader names before a collect job starts."""
+        cleaned = [item.strip() for item in queries if item.strip()]
+        if not cleaned:
+            raise ValueError("At least one uploader is required")
+        client = BilibiliUploaderClient(
+            _existing_cookies(),
+            page_delay=PAGE_DELAY_SECONDS,
+        )
+        resolved: list[dict[str, object]] = []
+        ambiguous: list[dict[str, object]] = []
+        for query in cleaned:
+            try:
+                uploader = client.resolve(query)
+            except AmbiguousUploaderError as exc:
+                ambiguous.append(
+                    {
+                        "query": exc.query,
+                        "candidates": [item.as_dict() for item in exc.candidates],
+                    }
+                )
+                continue
+            resolved.append({"query": query, **uploader.as_dict()})
+        return {"resolved": resolved, "ambiguous": ambiguous}
+
     def start_collect(
         self,
         keywords: list[str],
         date_from: str,
         date_to: str,
         search_delay: float = SEARCH_DELAY_SECONDS,
+        uploaders: list[str] | None = None,
     ) -> JobSnapshot:
         cleaned = [item.strip() for item in keywords if item.strip()]
-        if not cleaned:
-            raise ValueError("At least one search keyword is required")
-        start = parse_iso_date(date_from)
-        end = parse_iso_date(date_to)
-        if start > end:
+        cleaned_uploaders = [item.strip() for item in (uploaders or []) if item.strip()]
+        if not cleaned and not cleaned_uploaders:
+            raise ValueError("At least one search keyword or uploader is required")
+        start = parse_iso_date(date_from) if date_from else None
+        end = parse_iso_date(date_to) if date_to else None
+        if cleaned and (start is None or end is None):
+            raise ValueError("Keyword collect needs both start and end dates")
+        if (start is None) != (end is None):
+            raise ValueError("Pass both start and end dates, or neither")
+        if start is not None and end is not None and start > end:
             raise ValueError(f"Start date {date_from} is after end date {date_to}")
 
         def run() -> str:
             prepare_task(self.task_path, create=True)
             cookies = _existing_cookies()
-            result = collect_videos(
-                self.task_path,
-                cleaned,
-                start,
-                end,
-                BilibiliSearcher(
-                    cookies,
-                    page_delay=PAGE_DELAY_SECONDS,
+            summaries: list[str] = []
+            failed = 0
+            if cleaned_uploaders:
+                uploader_result = collect_uploaders(
+                    self.task_path,
+                    cleaned_uploaders,
+                    BilibiliUploaderClient(
+                        cookies,
+                        page_delay=PAGE_DELAY_SECONDS,
+                        archive_delay=UP_ARCHIVE_PAGE_DELAY_SECONDS,
+                        on_status=self._log,
+                    ),
+                    date_from=start,
+                    date_to=end,
                     on_status=self._log,
-                ),
-                on_status=self._log,
-                search_delay=search_delay,
-                keyword_delay=max(KEYWORD_DELAY_SECONDS, search_delay),
-            )
-            summary = (
-                "collect done: "
-                f"searched {result.searched}, skipped {result.skipped}, "
-                f"new {result.new_videos}, split {result.split}, "
-                f"truncated {result.truncated}, failed {result.failed}"
-            )
-            if result.failed:
+                    search_delay=search_delay,
+                    keyword_delay=max(KEYWORD_DELAY_SECONDS, search_delay),
+                )
+                failed += uploader_result.failed
+                summaries.append(
+                    "uploader collect done: "
+                    f"searched {uploader_result.searched}, "
+                    f"skipped {uploader_result.skipped}, "
+                    f"new {uploader_result.new_videos}, "
+                    f"failed {uploader_result.failed}"
+                )
+            if cleaned:
+                if start is None or end is None:
+                    raise ValueError("Keyword collect needs both start and end dates")
+                result = collect_videos(
+                    self.task_path,
+                    cleaned,
+                    start,
+                    end,
+                    BilibiliSearcher(
+                        cookies,
+                        page_delay=PAGE_DELAY_SECONDS,
+                        on_status=self._log,
+                    ),
+                    on_status=self._log,
+                    search_delay=search_delay,
+                    keyword_delay=max(KEYWORD_DELAY_SECONDS, search_delay),
+                )
+                failed += result.failed
+                summaries.append(
+                    "collect done: "
+                    f"searched {result.searched}, skipped {result.skipped}, "
+                    f"new {result.new_videos}, split {result.split}, "
+                    f"truncated {result.truncated}, failed {result.failed}"
+                )
+            summary = " | ".join(summaries)
+            if failed:
                 raise RuntimeError(summary)
             return summary
 

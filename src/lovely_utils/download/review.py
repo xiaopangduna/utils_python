@@ -125,12 +125,19 @@ REVIEW_PAGE = """<!DOCTYPE html>
       <span class="help">平台</span>
       <span id="collectPlatform">B站</span>
       <input id="collectKeywords" placeholder="关键词，逗号分隔" size="22">
+      <input id="collectUploaders" placeholder="UP主名字，逗号分隔" size="22">
       <input id="collectFrom" type="date">
       <input id="collectTo" type="date">
       <button id="collectBtn">收集</button>
     </div>
+    <div class="view-bar" id="uploaderPickBar" hidden>
+      <div>
+        <div class="help">有重名或未精确匹配的 UP 主，请点选一个账号后再收集。</div>
+        <div id="uploaderCandidates"></div>
+      </div>
+    </div>
     <div class="notice">
-      注意：B站检索结果不稳定。同一日期窗口的接口条数可能前后变化，也可能误报接近 1000 条；日期过滤偶尔会漏出窗口外的视频。接口条数是最近一次探测值，入库条数是本地已保存数量，两者不必相等。再次收集仍可能补到新视频。当前只支持 B 站。
+      注意：B站检索结果不稳定。同一日期窗口的接口条数可能前后变化，也可能误报接近 1000 条；日期过滤偶尔会漏出窗口外的视频。接口条数是最近一次探测值，入库条数是本地已保存数量，两者不必相等。再次收集仍可能补到新视频。当前只支持 B 站。按 UP 主收集时，名字如果重名或没有精确匹配，需要先点选账号。UP 主收集可以不填日期，不填就收全部公开投稿。
     </div>
     <div class="view-bar" id="searchLogBar">
       <div>
@@ -256,9 +263,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
       emptyRuns.hidden = data.items.length > 0;
       data.items.forEach(item => {
         const row = document.createElement("tr");
-        const rangeText = item.date_from === item.date_to
-          ? item.date_from
-          : `${item.date_from} .. ${item.date_to}`;
+        const rangeText = formatCollectRange(item.date_from, item.date_to);
         row.innerHTML = `
           <td>${escapeHtml(item.started_at || "")}</td>
           <td>${escapeHtml(item.finished_at || "")}</td>
@@ -284,7 +289,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
       emptySearch.hidden = data.items.length > 0;
       data.items.forEach(item => {
         const row = document.createElement("tr");
-        const windowText = item.date_from === item.date_to ? item.date_from : `${item.date_from} .. ${item.date_to}`;
+        const windowText = formatCollectRange(item.date_from, item.date_to);
         row.innerHTML = `
           <td>${escapeHtml(item.platform_label || item.platform || "")}</td>
           <td>${escapeHtml(item.keyword)}</td>
@@ -587,6 +592,112 @@ REVIEW_PAGE = """<!DOCTYPE html>
       }[ch]));
     }
 
+    function formatCollectRange(dateFrom, dateTo) {
+      if (!dateFrom && !dateTo) return "全部";
+      if (!dateFrom || dateFrom === dateTo) return dateTo || dateFrom || "全部";
+      return `${dateFrom} .. ${dateTo}`;
+    }
+
+    function splitCollectValues(value) {
+      return value.split(/[,，]/).map(item => item.trim()).filter(Boolean);
+    }
+
+    function renderUploaderCandidates(groups) {
+      const bar = document.getElementById("uploaderPickBar");
+      const box = document.getElementById("uploaderCandidates");
+      box.innerHTML = "";
+      if (!groups.length) {
+        bar.hidden = true;
+        return;
+      }
+      bar.hidden = false;
+      groups.forEach(group => {
+        const wrap = document.createElement("div");
+        wrap.style.marginTop = "8px";
+        const title = document.createElement("div");
+        title.className = "help";
+        title.textContent = group.candidates.length
+          ? `「${group.query}」请选择账号`
+          : `「${group.query}」没有找到 UP 主`;
+        wrap.appendChild(title);
+        group.candidates.forEach(candidate => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.style.margin = "6px 8px 0 0";
+          button.textContent =
+            `${candidate.uname} · mid ${candidate.mid} · 粉丝 ${candidate.fans} · 投稿 ${candidate.videos}`;
+          button.onclick = () => chooseUploader(group.query, candidate.mid);
+          wrap.appendChild(button);
+        });
+        box.appendChild(wrap);
+      });
+    }
+
+    function chooseUploader(query, mid) {
+      const input = document.getElementById("collectUploaders");
+      const values = splitCollectValues(input.value).map(item => item === query ? mid : item);
+      input.value = values.join("，");
+      renderUploaderCandidates([]);
+      document.getElementById("collectBtn").click();
+    }
+
+    async function startCollect() {
+      const keywords = splitCollectValues(document.getElementById("collectKeywords").value);
+      const uploaders = splitCollectValues(document.getElementById("collectUploaders").value);
+      const dateFrom = document.getElementById("collectFrom").value;
+      const dateTo = document.getElementById("collectTo").value;
+      if (!keywords.length && !uploaders.length) {
+        state.jobError = "请填写关键词或 UP 主";
+        document.getElementById("searchJobStatus").textContent = state.jobError;
+        return;
+      }
+      if (keywords.length && (!dateFrom || !dateTo)) {
+        state.jobError = "关键词收集需要填写开始和结束日期";
+        document.getElementById("searchJobStatus").textContent = state.jobError;
+        return;
+      }
+      if ((dateFrom && !dateTo) || (!dateFrom && dateTo)) {
+        state.jobError = "开始和结束日期要一起填，或都不填";
+        document.getElementById("searchJobStatus").textContent = state.jobError;
+        return;
+      }
+      if (uploaders.length) {
+        const response = await fetch("/api/uploaders/resolve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uploaders })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          state.jobError = data.error || "无法识别 UP 主";
+          document.getElementById("searchJobStatus").textContent = state.jobError;
+          return;
+        }
+        if ((data.ambiguous || []).length) {
+          renderUploaderCandidates(data.ambiguous);
+          state.jobError = "请先选择要收集的 UP 主";
+          document.getElementById("searchJobStatus").textContent = state.jobError;
+          return;
+        }
+        renderUploaderCandidates([]);
+        const resolved = (data.resolved || []).map(item => item.mid);
+        startJob("/api/jobs/collect", {
+          keywords,
+          uploaders: resolved,
+          date_from: dateFrom,
+          date_to: dateTo
+        });
+        return;
+      }
+      renderUploaderCandidates([]);
+      startJob("/api/jobs/collect", {
+        keywords,
+        uploaders: [],
+        date_from: dateFrom,
+        date_to: dateTo
+      });
+    }
+
     document.getElementById("tabSearch").onclick = () => showView("search");
     document.getElementById("tabReview").onclick = () => showView("review");
     document.getElementById("downloadFilter").onchange = () => { state.offset = 0; loadPage(); };
@@ -618,15 +729,7 @@ REVIEW_PAGE = """<!DOCTYPE html>
     };
     document.getElementById("batchYesBtn").onclick = () => batchReview("1");
     document.getElementById("batchNoBtn").onclick = () => batchReview("0");
-    document.getElementById("collectBtn").onclick = () => {
-      const keywords = document.getElementById("collectKeywords").value
-        .split(/[,，]/).map(item => item.trim()).filter(Boolean);
-      startJob("/api/jobs/collect", {
-        keywords,
-        date_from: document.getElementById("collectFrom").value,
-        date_to: document.getElementById("collectTo").value
-      });
-    };
+    document.getElementById("collectBtn").onclick = () => { startCollect(); };
     document.getElementById("downloadBtn").onclick = () => startJob("/api/jobs/download", {});
     document.getElementById("loginBtn").onclick = () => startJob("/api/jobs/login", {});
     document.addEventListener("keydown", event => {
@@ -836,6 +939,17 @@ def _handler_for(task_path: Path, runner: JobRunner) -> type[BaseHTTPRequestHand
                 runner.ensure_covers()
                 self._json(200, runner.public_state())
                 return
+            if parsed.path == "/api/uploaders/resolve":
+                uploaders = payload.get("uploaders") or []
+                if isinstance(uploaders, str):
+                    uploaders = [
+                        part.strip() for part in uploaders.split(",") if part.strip()
+                    ]
+                try:
+                    self._json(200, runner.resolve_uploaders(list(uploaders)))
+                except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                    self._json(400, {"error": str(exc)})
+                return
             try:
                 snapshot = _start_job(runner, parsed.path, payload)
             except JobBusyError as exc:
@@ -871,10 +985,14 @@ def _start_job(runner: JobRunner, path: str, payload: dict) -> object:
         keywords = payload.get("keywords") or []
         if isinstance(keywords, str):
             keywords = [part.strip() for part in keywords.split(",") if part.strip()]
+        uploaders = payload.get("uploaders") or []
+        if isinstance(uploaders, str):
+            uploaders = [part.strip() for part in uploaders.split(",") if part.strip()]
         return runner.start_collect(
             list(keywords),
             str(payload.get("date_from") or ""),
             str(payload.get("date_to") or ""),
+            uploaders=list(uploaders),
         )
     if path == "/api/jobs/covers":
         return runner.start_covers(month=str(payload.get("month") or ""))
@@ -937,7 +1055,7 @@ def _list_searches(task_path: Path) -> dict[str, object]:
             for video in videos
             if search.keyword
             in {part.strip() for part in video.keywords.split(",") if part.strip()}
-            and search.date_from <= video.pubdate[:10] <= date_to
+            and _video_in_search_window(video.pubdate, search.date_from, date_to)
         )
         hit_count = _parse_count(search.hit_count)
         hit_total += hit_count
@@ -1073,6 +1191,19 @@ def _catalog_filters(task_path: Path) -> dict[str, object]:
         "keywords": keywords,
         "default_month": default_month,
     }
+
+
+def _video_in_search_window(pubdate: str, date_from: str, date_to: str) -> bool:
+    """Return True when ``pubdate`` belongs to a search window.
+
+    Empty dates mean an unbounded uploader collect.
+    """
+    if not date_from and not date_to:
+        return True
+    day = pubdate[:10]
+    start = date_from or date_to
+    end = date_to or date_from
+    return start <= day <= end
 
 
 def _first(query: dict[str, list[str]], key: str) -> str:

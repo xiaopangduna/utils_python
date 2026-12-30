@@ -1190,6 +1190,7 @@ def test_download_cli_exposes_collect_and_video():
     export_help = runner.invoke(app, ["download", "export", "--help"])
     assert collect_help.exit_code == 0
     assert "--keyword" in collect_help.stdout
+    assert "--up" in collect_help.stdout
     assert "--from" in collect_help.stdout
     assert "--search-delay" in collect_help.stdout
     assert "--cover-delay" not in collect_help.stdout
@@ -1606,6 +1607,8 @@ def test_workbench_opens_empty_task_folder(tmp_path: Path):
         assert "检索记录" in page and "当前窗口" in page
         assert "平台" in page and "B站" in page
         assert "注意：B站检索结果不稳定" in page
+        assert 'id="collectUploaders"' in page
+        assert "UP主名字" in page
         assert "searchJobLog" in page and "reviewJobLog" in page
         assert "coversBtn" not in page
         assert "全选本页" in page and 'id="batchYesBtn"' in page
