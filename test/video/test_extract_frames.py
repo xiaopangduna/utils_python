@@ -11,6 +11,7 @@ from lovely_utils.video.video_processor import (
     allocate_output_dir_names,
     collect_video_files,
     deduplicate_frames,
+    frame_filename_prefix,
     passthrough_frame_sync_args,
 )
 
@@ -68,11 +69,11 @@ def test_extract_frame_from_video_saves_every_nth_frame(tmp_path: Path):
     names = sorted(path.name for path in save_dir.glob("frame_*.jpg"))
     assert result.saved == 5
     assert names == [
-        "frame_00000.jpg",
-        "frame_00002.jpg",
-        "frame_00004.jpg",
-        "frame_00006.jpg",
-        "frame_00008.jpg",
+        "frame_sample_00000.jpg",
+        "frame_sample_00002.jpg",
+        "frame_sample_00004.jpg",
+        "frame_sample_00006.jpg",
+        "frame_sample_00008.jpg",
     ]
 
 
@@ -156,10 +157,10 @@ def test_extract_frames_cli(tmp_path: Path):
     assert "done: 1 succeeded, 0 failed, 4 frame(s)" in result.stdout
     output_dir = save_dir / "sample"
     assert sorted(path.name for path in output_dir.glob("cam_*.jpg")) == [
-        "cam_00000.jpg",
-        "cam_00001.jpg",
-        "cam_00002.jpg",
-        "cam_00003.jpg",
+        "cam_sample_00000.jpg",
+        "cam_sample_00001.jpg",
+        "cam_sample_00002.jpg",
+        "cam_sample_00003.jpg",
     ]
 
 
@@ -199,6 +200,38 @@ def test_collect_video_files_reports_empty_directory_and_rejects_missing(tmp_pat
 
     with pytest.raises(FileNotFoundError, match="No video files found"):
         collect_video_files([empty])
+
+
+def test_frame_filename_prefix_keeps_stem_and_optional_prefix(tmp_path: Path):
+    video_path = tmp_path / "clip.avi"
+    hashed = tmp_path / (
+        "01a6cafe25d57018ed3fb430861c565889ee63c768bcde43142d0f9e4676da62.mp4"
+    )
+
+    assert frame_filename_prefix(video_path) == "clip"
+    assert frame_filename_prefix(video_path, "") == "clip"
+    assert frame_filename_prefix(video_path, "cam") == "cam_clip"
+    assert (
+        frame_filename_prefix(hashed, "video")
+        == "video_01a6cafe25d57018ed3fb430861c565889ee63c768bcde43142d0f9e4676da62"
+    )
+
+
+def test_extract_frame_from_video_prefixes_hashed_stem_for_video_import(tmp_path: Path):
+    video_hash = "01a6cafe25d57018ed3fb430861c565889ee63c768bcde43142d0f9e4676da62"
+    video_path = tmp_path / f"{video_hash}.avi"
+    save_dir = tmp_path / "frames"
+    _write_sample_video(video_path, frame_count=2)
+
+    result = VideoProcessor.extract_frame_from_video(
+        str(video_path), str(save_dir), freq=1, prefix="video"
+    )
+
+    assert result.saved == 2
+    assert sorted(path.name for path in save_dir.glob("*.jpg")) == [
+        f"video_{video_hash}_00000.jpg",
+        f"video_{video_hash}_00001.jpg",
+    ]
 
 
 def test_allocate_output_dir_names_disambiguates_same_stem(tmp_path: Path):

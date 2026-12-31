@@ -1,5 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Tools for reading videos and writing image sequences."""
+"""Tools for reading videos and writing image sequences.
+
+Extracted frame names:
+
+- Default: ``{video_stem}_{frame:05d}.jpg``
+- With ``prefix``: ``{prefix}_{video_stem}_{frame:05d}.jpg``
+
+The video identity in the filename is the source file stem. Extraction does
+not hash the video. Download outputs already stored as ``{sha256}.mp4`` can
+use ``prefix="video"`` to write ``video_{sha256}_{frame:05d}.jpg``, which
+``data_management`` import treats as a video frame and stores as
+``video_sha256``. A stem that is not 64 hex characters will not produce that
+field. Two videos with the same stem still collide after the frames are
+flattened into one directory.
+"""
 
 import functools
 import hashlib
@@ -117,6 +131,19 @@ class DedupResult:
 
     kept: int
     removed: int
+
+
+def frame_filename_prefix(video_path: str | Path, prefix: str | None = None) -> str:
+    """Return the filename prefix used in ``{prefix}_{frame:05d}.jpg``.
+
+    Default is the video stem. When ``prefix`` is set, the result is
+    ``{prefix}_{video_stem}``. An empty prefix is treated as unset.
+    """
+    path = Path(video_path)
+    stem = path.stem or path.name
+    if prefix:
+        return f"{prefix}_{stem}"
+    return stem
 
 
 def allocate_output_dir_names(videos: list[Path]) -> list[str]:
@@ -411,7 +438,8 @@ class VideoProcessor(object):
             path_video: Path of the video file.
             path_save: Directory where extracted frames are saved.
             freq: Save one frame every ``freq`` decoded frames. Defaults to 5.
-            prefix: Filename prefix. Defaults to the video file name without its suffix.
+            prefix: Optional filename prefix. Defaults to the video stem.
+                When set, saved names are ``{prefix}_{video_stem}_{frame:05d}.jpg``.
             on_progress: Optional callback ``(frames_read, total_frames, saved)``.
                 ``total_frames`` is 0 when the container does not report a length.
                 Calls are throttled to about 10 Hz, with a final call after ffmpeg exits.
@@ -428,7 +456,7 @@ class VideoProcessor(object):
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             raise RuntimeError("ffmpeg and ffprobe must be installed and on PATH")
 
-        frame_prefix = prefix or Path(path_video).stem or Path(path_video).name
+        frame_prefix = frame_filename_prefix(path_video, prefix)
         save_dir = Path(path_save)
         save_dir.mkdir(parents=True, exist_ok=True)
         container_frames = _container_frame_count(path_video)

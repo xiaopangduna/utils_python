@@ -40,7 +40,10 @@ def extract_frames(
     prefix: str | None = typer.Option(
         None,
         "--prefix",
-        help="Filename prefix for saved frames. Defaults to the video file name.",
+        help=(
+            "Optional filename prefix. Default names are {video}_{frame}.jpg. "
+            "With --prefix, names are {prefix}_{video}_{frame}.jpg."
+        ),
     ),
     dedup: bool = typer.Option(
         True,
